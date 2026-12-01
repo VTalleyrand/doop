@@ -91,25 +91,127 @@ function withSession(headers) {
   return { ...headers, cookie: [...own, cookieHeader()].join('; ') }
 }
 
+// ---- the Zaboka workspace a request works in (zaboka/WORKSPACES.md)
+// Named by the path /mcp/w/<id> (agents), else the X-Zaboka-Workspace header, else the
+// zaboka-workspace cookie the iframe handoff below sets. Doop holds a named request to that
+// workspace's canvases and confirms it with X-Zaboka-Workspace-Scope; an answer without the
+// confirmation is refused here, so a Doop started without ZABOKA_WORKSPACES fails closed.
+const SCOPE = 'x-zaboka-workspace',
+  SCOPE_NAME = 'x-zaboka-workspace-name',
+  SCOPE_CONFIRM = 'x-zaboka-workspace-scope'
+const SCOPE_COOKIE = 'zaboka-workspace',
+  SCOPE_NAME_COOKIE = 'zaboka-workspace-name'
+const ZABOKA_ID = /^[A-Za-z0-9._~:@-]{1,200}$/
+const MCP_SCOPED = /^\/mcp\/w\/([^/?#]+)\/?(\?.*)?$/
+function cookieValue(headers, name) {
+  for (const part of String(headers.cookie ?? '').split(';')) {
+    const at = part.indexOf('=')
+    if (at > 0 && part.slice(0, at).trim() === name) {
+      try {
+        return decodeURIComponent(part.slice(at + 1).trim())
+      } catch {
+        return part.slice(at + 1).trim()
+      }
+    }
+  }
+  return undefined
+}
+/** The address to pass on and the headers naming its scope, or an error to answer with. A caller
+ *  can narrow a request to a workspace but never widen one: the path wins over the header and the
+ *  cookie, and a header and cookie that disagree are refused. */
+function scoped(url, headers) {
+  const out = { ...headers }
+  delete out[SCOPE]
+  delete out[SCOPE_NAME]
+  const fromPath = MCP_SCOPED.exec(url ?? '')
+  if (fromPath) {
+    let id
+    try {
+      id = decodeURIComponent(fromPath[1])
+    } catch {
+      return { error: 'the workspace in /mcp/w/<id> is not a valid id' }
+    }
+    if (!ZABOKA_ID.test(id)) return { error: 'the workspace in /mcp/w/<id> is not a valid id' }
+    out[SCOPE] = id
+    if (typeof headers[SCOPE_NAME] === 'string') out[SCOPE_NAME] = headers[SCOPE_NAME]
+    return { url: `/mcp${fromPath[2] ?? ''}`, headers: out, scope: id }
+  }
+  if (Array.isArray(headers[SCOPE])) return { error: 'X-Zaboka-Workspace was sent more than once' }
+  const fromHeader = headers[SCOPE],
+    fromCookie = cookieValue(headers, SCOPE_COOKIE)
+  if (fromHeader !== undefined && fromCookie !== undefined && fromHeader !== fromCookie)
+    return { error: 'X-Zaboka-Workspace and the zaboka-workspace cookie name different workspaces' }
+  const id = fromHeader ?? fromCookie
+  if (id === undefined) return { url, headers: out }
+  if (!ZABOKA_ID.test(id)) return { error: 'X-Zaboka-Workspace is not a valid id' }
+  out[SCOPE] = id
+  const name = fromHeader !== undefined ? headers[SCOPE_NAME] : cookieValue(headers, SCOPE_NAME_COOKIE)
+  if (typeof name === 'string' && name) out[SCOPE_NAME] = fromHeader !== undefined ? name : encodeURIComponent(name)
+  return { url, headers: out, scope: id }
+}
+const refuse = (res, status, words) => {
+  res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' })
+  res.end(words)
+}
+const UNSCOPED_DOOP =
+  'Doop answered without holding this request to its Zaboka workspace. Start Doop with ZABOKA_WORKSPACES=true.'
+
+/* Zaboka's Design window opens a canvas with ?zaboka-workspace=<id> (and optionally
+   ?zaboka-workspace-name=) so everything that page loads, its WebSocket included, stays in that
+   workspace. A page cannot add a header to its own requests, so the door keeps the workspace in a
+   cookie and moves on to the same address without the parameters, as it does for the theme. */
+function scopeCookies(url) {
+  const id = url.searchParams.get('zaboka-workspace')
+  if (id === null) return []
+  if (!ZABOKA_ID.test(id)) return null
+  const name = url.searchParams.get('zaboka-workspace-name')
+  url.searchParams.delete('zaboka-workspace')
+  url.searchParams.delete('zaboka-workspace-name')
+  const cookie = (key, value) => `${key}=${encodeURIComponent(value)}; Path=/; HttpOnly; SameSite=Lax`
+  return [
+    cookie(SCOPE_COOKIE, id),
+    name ? cookie(SCOPE_NAME_COOKIE, name.slice(0, 80)) : `${SCOPE_NAME_COOKIE}=; Path=/; Max-Age=0`,
+  ]
+}
+
 /* Zaboka's Design window opens a canvas with ?zaboka-theme=light|dark so Doop
    matches Zaboka's look. Doop keeps its choice in localStorage ('doop-theme',
    src/lib/theme.ts, read by index.html before the bundle), so the door saves
    it there and moves on to the same address without the parameter. Doop's
    own code is untouched, so upstream merges stay clean. */
-function themeHandoff(req, res) {
-  if (req.method !== 'GET' || !req.url?.includes('zaboka-theme=')) return false
+function handoff(req, res) {
+  if (req.method !== 'GET' || !/[?&]zaboka-(?:theme|workspace)=/.test(req.url ?? '')) return false
   const url = new URL(req.url, 'http://door')
+  const scopeSet = scopeCookies(url)
+  if (scopeSet === null) {
+    refuse(res, 400, 'zaboka-workspace must be one id of letters, digits and . _ ~ : @ -')
+    return true
+  }
   const theme = url.searchParams.get('zaboka-theme')
-  if (theme !== 'light' && theme !== 'dark') return false
-  url.searchParams.delete('zaboka-theme')
+  const themed = theme === 'light' || theme === 'dark'
+  if (themed) url.searchParams.delete('zaboka-theme')
   const next = url.pathname + (url.search || '') + url.hash
-  res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
-  res.end(`<!doctype html><meta charset="utf-8"><style>html{background:${theme === 'dark' ? '#0a0a0a' : '#fff'}}</style><script>try{localStorage.setItem('doop-theme',${JSON.stringify(theme)})}catch{}location.replace(${JSON.stringify(next)})</script>`)
+  if (!themed) {
+    if (!scopeSet.length) return false
+    res.writeHead(302, { location: next, 'set-cookie': scopeSet, 'cache-control': 'no-store' })
+    res.end()
+    return true
+  }
+  const headers = { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' }
+  res.writeHead(200, scopeSet.length ? { ...headers, 'set-cookie': scopeSet } : headers)
+  res.end(
+    `<!doctype html><meta charset="utf-8"><style>html{background:${theme === 'dark' ? '#0a0a0a' : '#fff'}}</style><script>try{localStorage.setItem('doop-theme',${JSON.stringify(theme)})}catch{}location.replace(${JSON.stringify(next)})</script>`,
+  )
   return true
 }
 
 const server = createServer(async (req, res) => {
-  if (themeHandoff(req, res)) return
+  if (handoff(req, res)) return
+  const pass = scoped(req.url, req.headers)
+  if (pass.error) {
+    req.resume()
+    return refuse(res, 400, pass.error)
+  }
   try {
     // Sign out would end the session everyone shares: answer it here and leave the session alone.
     if (req.method === 'POST' && req.url?.startsWith('/api/auth/sign-out')) {
@@ -125,8 +227,12 @@ const server = createServer(async (req, res) => {
     return
   }
   const upstream = request(
-    { ...UPSTREAM, method: req.method, path: req.url, headers: forAgents(req.url, withSession(req.headers)) },
+    { ...UPSTREAM, method: req.method, path: pass.url, headers: forAgents(pass.url, withSession(pass.headers)) },
     (answer) => {
+      if (pass.scope && !answer.headers[SCOPE_CONFIRM]) {
+        answer.resume()
+        return refuse(res, 502, UNSCOPED_DOOP)
+      }
       const headers = { ...answer.headers }
       if (headers['set-cookie']) {
         keep(headers['set-cookie'])
@@ -147,6 +253,11 @@ const server = createServer(async (req, res) => {
 })
 
 server.on('upgrade', async (req, socket, head) => {
+  const pass = scoped(req.url, req.headers)
+  if (pass.error) {
+    socket.end(`HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\n\r\n`)
+    return
+  }
   try {
     await signedIn()
   } catch {
@@ -154,21 +265,50 @@ server.on('upgrade', async (req, socket, head) => {
     return
   }
   const upstream = connect(UPSTREAM.port, UPSTREAM.host, () => {
-    const headers = withSession(req.headers)
+    const headers = withSession(pass.headers)
     const lines = Object.entries(headers).flatMap(([name, value]) =>
       Array.isArray(value) ? value.map((one) => `${name}: ${one}`) : [`${name}: ${value}`],
     )
-    upstream.write(`${req.method} ${req.url} HTTP/1.1\r\n${lines.join('\r\n')}\r\n\r\n`)
+    upstream.write(`${req.method} ${pass.url} HTTP/1.1\r\n${lines.join('\r\n')}\r\n\r\n`)
     if (head?.length) upstream.write(head)
-    upstream.pipe(socket)
-    socket.pipe(upstream)
+    if (!pass.scope) {
+      upstream.pipe(socket)
+      socket.pipe(upstream)
+      return
+    }
+    /* a scoped socket opens only when Doop's handshake confirms the scope */
+    let answer = Buffer.alloc(0)
+    const read = (chunk) => {
+      answer = Buffer.concat([answer, chunk])
+      const end = answer.indexOf('\r\n\r\n')
+      if (end < 0) {
+        if (answer.length > 64 * 1024) endBoth()
+        return
+      }
+      upstream.off('data', read)
+      const confirmed = answer
+        .subarray(0, end)
+        .toString('latin1')
+        .split('\r\n')
+        .some((line) => line.toLowerCase().startsWith(`${SCOPE_CONFIRM}:`))
+      if (!confirmed) {
+        log(UNSCOPED_DOOP)
+        endBoth()
+        return
+      }
+      socket.write(answer)
+      upstream.pipe(socket)
+      socket.pipe(upstream)
+    }
+    upstream.on('data', read)
+    upstream.once('close', endBoth)
   })
-  const end = () => {
+  function endBoth() {
     upstream.destroy()
     socket.destroy()
   }
-  upstream.on('error', end)
-  socket.on('error', end)
+  upstream.on('error', endBoth)
+  socket.on('error', endBoth)
 })
 
 server.listen(PORT, '127.0.0.1', () =>
