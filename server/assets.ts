@@ -217,12 +217,17 @@ export async function imagesForFrames(frameIds: string[]): Promise<Map<string, F
   return images
 }
 
-/** The canvas an asset was uploaded to, read from its row alone (no bytes);
- *  undefined for an unknown id and for one stored without a canvas (a
- *  library font, a profile photo). */
-export async function assetCanvasId(id: string): Promise<string | undefined> {
-  const [row] = await db.select({ canvasId: t.assets.canvasId }).from(t.assets).where(eq(t.assets.id, id))
-  return row?.canvasId ?? undefined
+/** Who an asset belongs to, read from its row alone (no bytes): the canvas
+ *  it was uploaded to, else the account that stored it without one (a
+ *  library font, a profile photo). Undefined for an unknown id. */
+export async function assetHome(
+  id: string,
+): Promise<{ canvasId: string | null; ownerId: string | null; ext: string } | undefined> {
+  const [row] = await db
+    .select({ canvasId: t.assets.canvasId, ownerId: t.assets.ownerId, ext: t.assets.ext })
+    .from(t.assets)
+    .where(eq(t.assets.id, id))
+  return row
 }
 
 export async function getAsset(id: string, signal?: AbortSignal): Promise<{ meta: AssetMeta; buf: Buffer } | null> {
