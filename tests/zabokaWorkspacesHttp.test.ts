@@ -8,6 +8,8 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { Client, freePort, startServer, type Server } from './harness.ts'
 import { startDoor, type Door } from './zabokaDoor.ts'
 import { doopWorkspaceIdFor } from '../zaboka/workspaceScope.ts'
+import { ttf } from './fontFiles.ts'
+import type { CustomFont } from '../shared/fonts.ts'
 
 /* Zaboka workspace scoping (zaboka/WORKSPACES.md): one Doop account, the one the door signs in as,
    works for several Zaboka workspaces. A request naming workspace B must not see, change, copy or
@@ -376,6 +378,166 @@ describe('moving unfiled canvases into a scope', () => {
     /* the canvases are still there for the account, unscoped */
     expect((await as(owner, null).get(`/api/canvases/${one.id}`)).status).toBe(200)
   })
+})
+
+describe('adopting an old workspace into a scope', () => {
+  const TARGET = 'ws_adopt'
+  const OTHER = 'ws_adopt_other'
+  type Adopted = {
+    from: string
+    to: string
+    dryRun: boolean
+    moved: { canvases: number; fonts: number; assets: number; agents: number; agentOverrides: number }
+  }
+  const AGENT = {
+    name: 'Critic',
+    handle: 'critic',
+    color: '#db2777',
+    blurb: 'Reads the page as a stranger would',
+    brief: 'You are the critic. Say what a first-time visitor would not understand on the page.',
+  }
+  let owner: Client
+  let old: string
+  let target: string
+  let oldCanvas: Canvas
+  let font: CustomFont
+
+  const upload = (client: Client, workspace: string, headers: Record<string, string> = {}) =>
+    client.req(`/api/fonts?workspace=${workspace}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream', 'X-File-Name': 'Brand.ttf', ...headers },
+      body: new Uint8Array(ttf({ family: 'Brand Sans' })),
+    })
+  const adopt = (client: Client, body: unknown, id: string | null = TARGET) =>
+    client.req('/api/zaboka/adopt-workspace', {
+      method: 'POST',
+      headers: id ? scope(id) : {},
+      body: JSON.stringify(body),
+    })
+
+  beforeAll(async () => {
+    owner = await new Client(server).signUp('adopter@zaboka.test', 'Adopter')
+    old = (await json<{ id: string }>(await as(owner, null).post('/api/workspaces', { name: 'Old Design' }))).id
+    oldCanvas = await json<Canvas>(await as(owner, null).post('/api/canvases', { name: 'Landing', workspaceId: old }))
+    expect(oldCanvas.workspaceId).toBe(old)
+    font = await json<CustomFont>(await upload(owner, old))
+    expect((await as(owner, null).post(`/api/agents?workspace=${old}`, AGENT)).status).toBe(200)
+    expect((await as(owner, null).patch(`/api/agents/builtin/ux?workspace=${old}`, { color: '#112233' })).status).toBe(
+      200,
+    )
+    expect(
+      (await as(owner, null).patch(`/api/agents/builtin/copy?workspace=${old}`, { color: '#445566' })).status,
+    ).toBe(200)
+
+    /* the scope already holds a canvas, a face, an agent and a change of the same names */
+    const landing = await json<Canvas>(await as(owner, TARGET).post('/api/canvases', { name: 'Landing' }))
+    target = landing.workspaceId!
+    expect((await upload(owner, target, scope(TARGET))).status).toBe(200)
+    expect((await as(owner, TARGET).post(`/api/agents?workspace=${target}`, AGENT)).status).toBe(200)
+    expect(
+      (await as(owner, TARGET).patch(`/api/agents/builtin/copy?workspace=${target}`, { color: '#778899' })).status,
+    ).toBe(200)
+  })
+
+  it('needs a scope, a workspace of the same owner, and no other Zaboka workspace’s', async () => {
+    expect((await adopt(owner, { from: old }, null)).status).toBe(400)
+    expect((await adopt(owner, {})).status).toBe(400)
+    expect((await adopt(owner, { from: 'nope' })).status).toBe(404)
+    expect((await adopt(owner, { from: target })).status).toBe(404)
+    /* someone else's workspace answers as a missing one */
+    const theirs = (await json<{ id: string }>(await as(stranger, null).post('/api/workspaces', { name: 'Theirs' }))).id
+    const refused = await adopt(owner, { from: theirs })
+    expect(refused.status).toBe(404)
+    expect(await refused.json()).toEqual(await json(await adopt(owner, { from: 'nope' })))
+    /* another Zaboka workspace's scope is not an old workspace */
+    const other = (await json<Canvas>(await as(owner, OTHER).post('/api/canvases', { name: 'Other' }))).workspaceId!
+    expect((await adopt(owner, { from: other })).status).toBe(409)
+  })
+
+  it('counts on a dry run and changes nothing', async () => {
+    const dry = await adopt(owner, { from: old, dryRun: true })
+    expect(dry.status).toBe(200)
+    expect(await json<Adopted>(dry)).toEqual({
+      from: old,
+      to: target,
+      dryRun: true,
+      moved: { canvases: 1, fonts: 1, assets: 1, agents: 1, agentOverrides: 1 },
+    })
+    expect((await as(owner, null).get(`/api/canvases/${oldCanvas.id}`)).status).toBe(200)
+    expect((await json<CustomFont[]>(await as(owner, null).get(`/api/fonts?workspace=${old}`))).length).toBe(1)
+  })
+
+  it('moves everything, keeps both of a name, and archives the old workspace', async () => {
+    const done = await json<Adopted>(await adopt(owner, { from: old }))
+    expect(done).toEqual({
+      from: old,
+      to: target,
+      dryRun: false,
+      moved: { canvases: 1, fonts: 1, assets: 1, agents: 1, agentOverrides: 1 },
+    })
+
+    /* the canvas opens in the target scope, under a suffix, and in no other */
+    const moved = await as(owner, TARGET).get(`/api/canvases/${oldCanvas.id}`)
+    expect(moved.status).toBe(200)
+    expect((await json<Canvas>(moved)).name).toBe('Landing (2)')
+    expect((await as(owner, OTHER).get(`/api/canvases/${oldCanvas.id}`)).status).toBe(404)
+    const listed = (await json<Canvas[]>(await as(owner, TARGET).get('/api/canvases'))).map((c) => c.name).sort()
+    expect(listed).toEqual(['Landing', 'Landing (2)'])
+
+    /* the font keeps its file (and so every frame loading it), under a family of its own */
+    const fonts = await json<CustomFont[]>(await as(owner, TARGET).get(`/api/fonts?workspace=${target}`))
+    const kept = fonts.find((f) => f.id === font.id)
+    expect(kept?.url).toBe(font.url)
+    expect(kept?.family).toBe('Brand Sans (2)')
+    expect(fonts.map((f) => f.family).sort()).toEqual(['Brand Sans', 'Brand Sans (2)'])
+    expect((await as(owner, OTHER).get(`/api/fonts?workspace=${target}`)).status).toBe(404)
+    const assetId = font.url.split('/a/')[1]!.split('.')[0]!
+    const assetOwner = await as(owner, TARGET).get(`/api/assets/${assetId}/owner`)
+    expect(await assetOwner.json()).toEqual({ workspaceId: target })
+
+    /* the agent is on the target's team beside the one of its name; the target's own change stands */
+    const team = await json<{ id: string; name: string }[]>(
+      await as(owner, TARGET).get(`/api/agents?workspace=${target}`),
+    )
+    expect(team.map((a) => `${a.id} ${a.name}`).sort()).toEqual(['critic Critic', 'critic2 Critic (2)'])
+    const builtIns = await json<{ id: string; color: string }[]>(
+      await as(owner, TARGET).get(`/api/agents/builtin?workspace=${target}`),
+    )
+    expect(builtIns.find((a) => a.id === 'ux')?.color).toBe('#112233')
+    expect(builtIns.find((a) => a.id === 'copy')?.color).toBe('#778899')
+
+    /* the old workspace is archived, not deleted: gone from every list, its canvas moved */
+    const unscoped = await json<{ workspaces: { id: string }[] }>(await as(owner, null).get('/api/workspaces'))
+    expect(unscoped.workspaces.map((w) => w.id)).toContain(target)
+    expect(unscoped.workspaces.map((w) => w.id)).not.toContain(old)
+    expect((await as(owner, null).get(`/api/canvases/${oldCanvas.id}`)).status).toBe(200)
+  })
+
+  it('finds nothing left on a second run', async () => {
+    expect(await json<Adopted>(await adopt(owner, { from: old }))).toEqual({
+      from: old,
+      to: target,
+      dryRun: false,
+      moved: { canvases: 0, fonts: 0, assets: 0, agents: 0, agentOverrides: 0 },
+    })
+  })
+
+  it('is stored: a restart finds everything where the move put it', async () => {
+    server.stop({ keepData: true })
+    server = await startServer(
+      { ZABOKA_WORKSPACES: 'true', RESIDENT_TASK_LIMIT: '10', TRUSTED_ORIGINS: `http://127.0.0.1:${doorPort}` },
+      server.dataDir,
+    )
+    const canvas = await as(owner, TARGET).get(`/api/canvases/${oldCanvas.id}`)
+    expect((await json<Canvas>(canvas)).name).toBe('Landing (2)')
+    const fonts = await json<CustomFont[]>(await as(owner, TARGET).get(`/api/fonts?workspace=${target}`))
+    expect(fonts.find((f) => f.id === font.id)?.url).toBe(font.url)
+    const team = await json<{ id: string }[]>(await as(owner, TARGET).get(`/api/agents?workspace=${target}`))
+    expect(team.map((a) => a.id).sort()).toEqual(['critic', 'critic2'])
+    const unscoped = await json<{ workspaces: { id: string }[] }>(await as(owner, null).get('/api/workspaces'))
+    expect(unscoped.workspaces.map((w) => w.id)).not.toContain(old)
+    expect((await json<Adopted>(await adopt(owner, { from: old }))).moved.canvases).toBe(0)
+  }, 60_000)
 })
 
 describe('archiving a workspace', () => {
