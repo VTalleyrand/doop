@@ -173,6 +173,9 @@ const schema = {
      logged line per kind of write, or a thrown error. Unset: 'warn' in development, 'off'
      in production and under test (the integration harness sets 'throw'). */
   DOOP_WRITE_BOUNDARY: str({ choices: ['', 'off', 'warn', 'throw'], default: '' }),
+  /* Zaboka's fork only (zaboka/WORKSPACES.md): a request naming a Zaboka workspace
+     (X-Zaboka-Workspace) sees and changes only that workspace's canvases. Off upstream. */
+  ZABOKA_WORKSPACES: bool({ default: false }),
   /* the stall watchdog (server/stallWatchdog.ts): a watcher thread logs the operations in
      flight once the event loop has not answered for STALL_LOG_MS, and ends the process
      (for the supervisor to restart it) after STALL_EXIT_MS; an operation that took

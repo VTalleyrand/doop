@@ -12,6 +12,7 @@ import { dropWorkspaceFonts } from './fonts.ts'
 import { dropWorkspaceAgents } from './customAgents.ts'
 import { notifyUsers } from './userEvents.ts'
 import { avatarUrl } from '../shared/avatar.ts'
+import { outsideZabokaScope } from '../zaboka/workspaceScope.ts'
 import { billedSeats, isBillingInterval, isWorkspaceActive, parseSeats } from '../shared/billing.ts'
 import type { BillingInterval, WorkspaceStatus } from '../shared/billing.ts'
 import { isLibraryPublishPolicy, isWorkspaceRole } from '../shared/types.ts'
@@ -145,7 +146,8 @@ export function workspaceIdsFor(userId: string): string[] {
 /** Everything the dashboard lists for a user: personal, invited, and every
  *  canvas of every workspace they belong to. */
 export function canvasesFor(userId: string) {
-  return store.listCanvases(userId, workspaceIdsFor(userId))
+  /* Zaboka seam: a scoped request lists one workspace (zaboka/WORKSPACES.md) */
+  return store.listCanvases(userId, workspaceIdsFor(userId)).filter((canvas) => !outsideZabokaScope(canvas))
 }
 
 /** May members grow this workspace right now? */
@@ -211,10 +213,11 @@ export function listFor(userId: string): WorkspaceSummary[] {
 
 /* ---- writes ---- */
 
-export function createWorkspace(name: string, ownerId: string): WorkspaceRecord {
+/* `id`: Zaboka seam, a Zaboka workspace's Doop workspace has a derived id (zaboka/WORKSPACES.md) */
+export function createWorkspace(name: string, ownerId: string, id: string = nanoid(10)): WorkspaceRecord {
   const now = Date.now()
   const ws: WorkspaceRecord = {
-    id: nanoid(10),
+    id,
     name,
     ownerId,
     status: 'inactive',

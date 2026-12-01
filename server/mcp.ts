@@ -174,6 +174,7 @@ const REVIEW_NUDGE =
 
 import type { Actor, Frame } from '../shared/types.ts'
 import { loadToolTargets } from './toolLoads.ts'
+import { zabokaWorkspaceFor } from '../zaboka/workspaceScopeRoutes.ts'
 
 /** Reaches agents whose session predates set_status (or who skipped the guide). */
 type ToolContent = { content: { type: 'text' | 'image'; [k: string]: unknown }[] }
@@ -591,7 +592,10 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
       },
     },
     async ({ name, workspace_id }) => {
-      if (workspace_id) {
+      /* Zaboka seam: a scoped call makes the canvas in its Zaboka workspace, whatever it names (zaboka/WORKSPACES.md) */
+      const scoped = zabokaWorkspaceFor(ownerId)
+      if (scoped === null) return err('this Zaboka workspace belongs to another Doop account')
+      if (workspace_id && !scoped) {
         const ws = workspaces.getWorkspace(workspace_id)
         if (!ws || !workspaces.isWorkspaceMember(ws.id, ownerId)) return err(`no workspace with id ${workspace_id}`)
         if (!workspaces.isActive(ws))
@@ -599,7 +603,7 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
       }
       /* owned by the connecting user — an ownerless canvas would be invisible
          on every dashboard (and was once visible on all of them) */
-      const canvas = store.createCanvas(name, ownerId, workspace_id)
+      const canvas = store.createCanvas(name, ownerId, scoped ?? workspace_id)
       return text({ id: canvas.id, name: canvas.name, url: `/c/${canvas.id}` })
     },
   )

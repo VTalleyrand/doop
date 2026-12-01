@@ -152,6 +152,13 @@ import { exportScaleSuffix, fitExportScale, parseExportScale } from '../shared/e
 import { emailShare } from './canvasShares.ts'
 import * as userEvents from './userEvents.ts'
 import type { Actor, Canvas, ClientMessage, Presence, ServerMessage } from '../shared/types.ts'
+import {
+  scopeFromHeaders,
+  SCOPE_CONFIRM_HEADER,
+  visibleInZabokaScope,
+  zabokaSocketScope,
+} from '../zaboka/workspaceScope.ts'
+import { zabokaScope, zabokaScopeGate, zabokaScopeResume, zabokaWorkspaceFor } from '../zaboka/workspaceScopeRoutes.ts'
 
 const PORT = env.PORT
 const HOST = env.HOST
@@ -458,6 +465,8 @@ app.use((req, res, next) => {
   })
   withinOperation(operation, () => writes.run(next))
 })
+/* Zaboka seam: a request naming a Zaboka workspace sees only its canvases (zaboka/WORKSPACES.md) */
+app.use(zabokaScope)
 
 /* The headless renderer's counters, for an uptime check that alerts when
    renders stop (kills climbing, a queue that never drains). Lazy, so a boot
@@ -768,6 +777,7 @@ for (const extension of extensions) {
 }
 
 app.use(express.json({ limit: '10mb' }))
+app.use(zabokaScopeResume) // Zaboka seam (zaboka/WORKSPACES.md)
 app.all('/gemini-cloud/mcp/:id', (req, res, next) => {
   handleGeminiCloudMcp(req, res).catch(next)
 })
@@ -896,6 +906,7 @@ app.use('/api', async (req, res, next) => {
     next(err)
   }
 })
+app.use('/api', zabokaScopeGate) // Zaboka seam (zaboka/WORKSPACES.md)
 
 /* Every route naming a canvas, frame or comment gets that canvas's frame
    HTML loaded before its handler runs (store.load), so handlers keep
@@ -1043,7 +1054,7 @@ function userActor(req: express.Request) {
 }
 
 function requireCanvas(req: express.Request, res: express.Response, canvasId: string, need: CanvasRole) {
-  const c = store.getCanvas(canvasId)
+  const c = visibleInZabokaScope(store.getCanvas(canvasId)) // Zaboka seam (zaboka/WORKSPACES.md)
   if (!c) {
     res.status(404).json({ error: 'not found' })
     return null
@@ -1534,8 +1545,10 @@ function requireGrowableWorkspace(req: express.Request, res: express.Response, w
 
 app.post('/api/canvases', (req, res) => {
   const name = String(req.body?.name || 'Untitled canvas')
-  const workspaceId = typeof req.body?.workspaceId === 'string' ? req.body.workspaceId : undefined
-  if (workspaceId && !requireGrowableWorkspace(req, res, workspaceId)) return
+  /* Zaboka seam: a scoped canvas is made in its Zaboka workspace, whatever the body says (zaboka/WORKSPACES.md) */
+  const scoped = zabokaWorkspaceFor(req.user!.id)
+  const workspaceId = scoped ?? (typeof req.body?.workspaceId === 'string' ? req.body.workspaceId : undefined)
+  if (workspaceId && !scoped && !requireGrowableWorkspace(req, res, workspaceId)) return
   res.json(store.createCanvas(name, req.user!.id, workspaceId))
 })
 
@@ -1546,10 +1559,12 @@ app.post('/api/canvases/:id/duplicate', async (req, res) => {
   /* a copy stays in the workspace when the copier is a member of it and the
      workspace may still take canvases; otherwise it lands in their personal space */
   const sourceWs = source.workspaceId ? workspaces.getWorkspace(source.workspaceId) : undefined
+  const scoped = zabokaWorkspaceFor(req.user!.id) // Zaboka seam: the copy stays in the scope (zaboka/WORKSPACES.md)
   const workspaceId =
-    sourceWs && workspaces.isWorkspaceMember(sourceWs.id, req.user!.id) && workspaces.isActive(sourceWs)
+    scoped ??
+    (sourceWs && workspaces.isWorkspaceMember(sourceWs.id, req.user!.id) && workspaces.isActive(sourceWs)
       ? sourceWs.id
-      : undefined
+      : undefined)
   try {
     const copy = await store.duplicateCanvas(source.id, req.user!.id, req.user!.name, { workspaceId })
     res.json(copy)
@@ -3337,6 +3352,11 @@ app.use(workBudgetRefusal)
 
 const server = http.createServer(app)
 const wss = new WebSocketServer({ server, path: '/ws' })
+/* Zaboka seam: a scoped upgrade says so, as scoped HTTP answers do (zaboka/WORKSPACES.md) */
+wss.on('headers', (headers, upgradeReq) => {
+  const scope = scopeFromHeaders(upgradeReq.headers)
+  if (scope && scope !== 'invalid') headers.push(`${SCOPE_CONFIRM_HEADER}: ${scope.workspaceId}`)
+})
 
 /* A signed-out visitor on a link-shared canvas watches it as a guest
    (guestCanvasRole): view only, silent like a view-as session (no presence,
@@ -3376,7 +3396,9 @@ wss.on('connection', (ws, upgradeReq) => {
   /* the session cookie rides the upgrade request; resolve it once */
   const sessionPromise = auth.api.getSession({ headers: fromNodeHeaders(upgradeReq.headers) }).catch(() => null)
 
+  const enterZabokaScope = zabokaSocketScope(upgradeReq, ws) // Zaboka seam (zaboka/WORKSPACES.md)
   ws.on('message', async (raw) => {
+    enterZabokaScope()
     let msg: ClientMessage
     try {
       msg = JSON.parse(String(raw))
@@ -3387,7 +3409,7 @@ wss.on('connection', (ws, upgradeReq) => {
 
     if (msg.type === 'join') {
       const session = await sessionPromise
-      let canvas = store.getCanvas(msg.canvasId)
+      let canvas = visibleInZabokaScope(store.getCanvas(msg.canvasId)) // Zaboka seam
       if (!session) {
         /* only a canvas the guest may open is loaded for them */
         if (canvas && guestCanvasRole(canvas)) canvas = await store.load(msg.canvasId)
@@ -3412,7 +3434,7 @@ wss.on('connection', (ws, upgradeReq) => {
       /* a socket that closed while it waited must not join: its close
          already ran, so it would sit in the room and pin the canvas */
       if (ws.readyState !== WebSocket.OPEN) return
-      canvas = store.getCanvas(msg.canvasId)
+      canvas = visibleInZabokaScope(store.getCanvas(msg.canvasId)) // Zaboka seam
       if (!canvas) {
         ws.close(4404, 'not found')
         return

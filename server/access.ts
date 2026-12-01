@@ -1,6 +1,7 @@
 import type { Canvas, ClientMessage } from '../shared/types.ts'
 import { roleAllows, type CanvasRole } from '../shared/canvasRole.ts'
 import { hasRole, isWorkspaceMember } from './workspaces.ts'
+import { outsideZabokaScope } from '../zaboka/workspaceScope.ts'
 
 /**
  * Canvas access, Figma-style: private by default. The owner always has
@@ -31,6 +32,7 @@ export function isAdmin(user: { role?: string | null } | undefined): boolean {
  *  owner, invited members and workspace members edit; anyone else gets the
  *  share link's level. */
 export function canvasRole(userId: string | undefined, canvas: Canvas): CanvasRole | null {
+  if (outsideZabokaScope(canvas)) return null // Zaboka seam: zaboka/WORKSPACES.md
   if (!canvas.ownerId) return 'edit'
   if (!userId) return null
   if (hasDurableCanvasAccess(userId, canvas)) return 'edit'
@@ -44,6 +46,7 @@ export function canvasRole(userId: string | undefined, canvas: Canvas): CanvasRo
  *  signed in can claim it. Only the room grants this: REST and MCP still
  *  need a session. */
 export function guestCanvasRole(canvas: Canvas): 'view' | null {
+  if (outsideZabokaScope(canvas)) return null // Zaboka seam: zaboka/WORKSPACES.md
   if (!canvas.ownerId) return null
   const link = canvas.linkAccess
   return link === 'view' || link === 'comment' || link === 'edit' ? 'view' : null
@@ -70,6 +73,7 @@ export function canEditCanvas(userId: string | undefined, canvas: Canvas): boole
  *  design-sync keys: a bearer secret minted or read through a share link
  *  would keep writing frames long after the owner turns the link off. */
 export function hasDurableCanvasAccess(userId: string | undefined, canvas: Canvas): boolean {
+  if (outsideZabokaScope(canvas)) return false // Zaboka seam: zaboka/WORKSPACES.md
   if (!userId || !canvas.ownerId) return false
   if (canvas.ownerId === userId || !!canvas.memberIds?.includes(userId)) return true
   return !!canvas.workspaceId && isWorkspaceMember(canvas.workspaceId, userId)
@@ -79,6 +83,7 @@ export function hasDurableCanvasAccess(userId: string | undefined, canvas: Canva
  *  and the owner/admins of the workspace it lives in — the org keeps
  *  control of the work done in its space. */
 export function canManageCanvas(userId: string | undefined, canvas: Canvas): boolean {
+  if (outsideZabokaScope(canvas)) return false // Zaboka seam: zaboka/WORKSPACES.md
   if (!userId) return false
   if (canvas.ownerId === userId) return true
   return !!canvas.workspaceId && hasRole(canvas.workspaceId, userId, 'admin')
