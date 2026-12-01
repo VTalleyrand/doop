@@ -37,6 +37,7 @@ export async function openCanvasPage(
 
 /** The stubs alone, for a test that has something to do before the page loads. */
 export async function prepareCanvasPage(page: Page): Promise<void> {
+  await keepUpstreamPanels(page)
   await page.evaluateOnNewDocument(() => {
     Object.defineProperty(window, 'WebSocket', {
       value: class {
@@ -57,6 +58,22 @@ export async function prepareCanvasPage(page: Page): Promise<void> {
           ? []
           : {}
     void request.respond({ status: 200, contentType: 'application/json', body: JSON.stringify(body) })
+  })
+}
+
+/**
+ * Zaboka's fork opens the editor in its studio layout (src/lib/panelLayout.ts), which has a page
+ * menu instead of the Pages panel and a fixed properties column. These tests cover upstream's
+ * panels, so they run in the floating layout, upstream's default. A test that picks a layout
+ * itself (the docked cases) keeps its pick.
+ */
+export async function keepUpstreamPanels(page: Page): Promise<void> {
+  await page.evaluateOnNewDocument(() => {
+    try {
+      if (!localStorage.getItem('doop:panel-layout')) localStorage.setItem('doop:panel-layout', 'floating')
+    } catch {
+      /* a document with no storage (about:blank) shows no editor */
+    }
   })
 }
 

@@ -2,6 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import type { Page } from 'puppeteer-core'
 import { findBrowserPath } from '../server/screenshot'
 import { pagePerTest, serveBuilt, type BuiltServer } from './browser'
+import { keepUpstreamPanels } from './canvasPageFixture'
 import { freePort, startServer, type Server } from './harness'
 
 describe.skipIf(!findBrowserPath())('page list controls and keyboard history', () => {
@@ -27,6 +28,7 @@ describe.skipIf(!findBrowserPath())('page list controls and keyboard history', (
     page = await pages.open()
     page.setDefaultTimeout(10_000)
     await page.setViewport({ width: 1400, height: 900 })
+    await keepUpstreamPanels(page)
     await page.goto(origin)
     const canvasId = await page.evaluate(async (email) => {
       const signup = await fetch('/api/auth/sign-up/email', {
