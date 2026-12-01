@@ -19,6 +19,11 @@ change is worth having, but prefer this folder for anything only Zaboka needs.
 Zaboka Design opens a canvas with `?zaboka-theme=light|dark`. `zaboka/door.mjs` saves that
 choice as Doop's theme in localStorage (`doop-theme`), then opens the same URL without the parameter.
 
+Each Zaboka workspace has its own Doop workspace: a request that names one (`X-Zaboka-Workspace`,
+`?zaboka-workspace=` on the Design window's first URL, or `/mcp/w/<id>` for agents) sees only that
+workspace's canvases. The contract, the seams in Doop's own files and the migration helper are in
+[WORKSPACES.md](WORKSPACES.md).
+
 Kept outside the repository, in `~/Library/Application Support/Doop/` (never commit any of it):
 
 | File            | What                                                                       |

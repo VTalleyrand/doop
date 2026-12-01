@@ -91,6 +91,8 @@ const SERVICES = [
       'local.zaboka.doop',
       [node, join(LIVE, 'node_modules/tsx/dist/cli.mjs'), `--env-file=${ENV}`, 'server/index.ts'],
       LIVE,
+      // a request the door names a Zaboka workspace for sees only that workspace (zaboka/WORKSPACES.md)
+      { ZABOKA_WORKSPACES: 'true' },
     ),
   ],
   [
