@@ -112,14 +112,8 @@ import * as authSchema from './db/auth-schema.ts'
 import * as persist from './db/persist.ts'
 import { handleMcpRequest } from './mcp.ts'
 import { RendererBusyError } from './renderBrowser.ts'
-import {
-  assetCanvasId,
-  getAsset,
-  reconcileAssetRefs,
-  beginTicketUpload,
-  endTicketUpload,
-  createAsset,
-} from './assets.ts'
+import { getAsset, reconcileAssetRefs, beginTicketUpload, endTicketUpload, createAsset } from './assets.ts'
+import { assetOwner } from './assetOwner.ts'
 import * as ingest from './ingest.ts'
 import * as agentKeys from './agentKeys.ts'
 import * as backgrounds from './backgrounds.ts'
@@ -3249,13 +3243,14 @@ app.get('/api/feedback/:id', (req, res) => {
 })
 
 /* Owner lookups for the files /a/<id>.<ext> and /i/<id>.<ext> serve: the
-   canvas an uploaded asset belongs to, and the canvas of the frame an image
+   canvas an uploaded asset belongs to (or, stored without one, its workspace:
+   server/assetOwner.ts), and the canvas of the frame an image
    renders. Read-only; unknown and not viewable are the same 404. */
 app.get('/api/assets/:id/owner', async (req, res, next) => {
   try {
-    const projectId = viewableCanvasId(req, await assetCanvasId(req.params.id))
-    if (!projectId) return res.status(404).json({ error: 'asset not found' })
-    res.json({ projectId })
+    const owner = await assetOwner(req.params.id, req.user!.id, (canvasId) => viewableCanvasId(req, canvasId))
+    if (!owner) return res.status(404).json({ error: 'asset not found' })
+    res.json(owner)
   } catch (error) {
     next(error)
   }

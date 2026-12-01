@@ -27,6 +27,16 @@ export async function setAvatar(userId: string, buf: Buffer): Promise<string> {
   return image
 }
 
+/** Is `/a/<assetId>.<ext>` the person's current profile photo? Only the
+ *  photo their account shows now counts, not one they replaced. */
+export async function isCurrentAvatar(userId: string, assetId: string, ext: string): Promise<boolean> {
+  const [row] = await db
+    .select({ image: authSchema.user.image })
+    .from(authSchema.user)
+    .where(eq(authSchema.user.id, userId))
+  return row?.image === `/a/${assetId}.${ext}`
+}
+
 /** Back to initials. */
 export async function clearAvatar(userId: string): Promise<void> {
   await db.update(authSchema.user).set({ image: null, updatedAt: new Date() }).where(eq(authSchema.user.id, userId))
