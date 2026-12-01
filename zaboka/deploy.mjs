@@ -27,10 +27,11 @@ const DOOR_PORT = 4410,
 const AGENTS = join(HOME, 'Library/LaunchAgents'),
   uid = process.getuid()
 const rollback = process.argv.includes('--rollback')
-// The door refuses every request that names no Zaboka workspace once this is 'true'
-// (zaboka/WORKSPACES.md). Kept 'false' until Zaboka always sends its workspace: its Design window
-// and its /mcp registration name none yet, so turning it on now would lock Zaboka out.
-const REQUIRE_WORKSPACE = 'false'
+// The door refuses every request that names no Zaboka workspace while this is 'true'
+// (zaboka/WORKSPACES.md, "Requiring a workspace"). Zaboka names its workspace on every Design
+// request, WebSocket and MCP call. Set it to 'false' and deploy to let unscoped callers in again.
+const REQUIRE_WORKSPACE = 'true'
+const HEALTH_WORKSPACE = 'doop-deploy-health'
 
 const say = (words) => console.log(`doop deploy: ${words}`)
 const fail = (words) => {
@@ -125,8 +126,10 @@ function restart() {
 async function healthy() {
   const door = `http://127.0.0.1:${DOOR_PORT}`,
     until = Date.now() + 120_000
-  // with the door requiring a workspace, the checks name one; none of them creates it
-  const scope = REQUIRE_WORKSPACE === 'true' ? { 'x-zaboka-workspace': 'doop-deploy-health' } : {}
+  // with the door requiring a workspace, every check names a throwaway one in the header, which none
+  // of them creates; a header rather than /mcp/w/<id>, so a rollback to a door older than workspaces
+  // still passes
+  const scope = REQUIRE_WORKSPACE === 'true' ? { 'x-zaboka-workspace': HEALTH_WORKSPACE } : {}
   let last = ''
   while (Date.now() < until) {
     try {
