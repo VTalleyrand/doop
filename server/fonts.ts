@@ -112,10 +112,17 @@ export async function addFont(
     if (!canUseScope(scope, user.id)) throw new FontInputError('this workspace no longer exists or you left it')
     /* again in the queue: two new families uploaded at once both passed the first look */
     checkFamilyRoom(scope, user.id, info.family)
-    const asset = await storeAsset(buf, info, { ownerId: user.id, uploadedBy: user.name })
+    const workspaceId = 'workspaceId' in scope ? scope.workspaceId : null
+    /* the asset keeps its workspace, so a frame loading it still has an
+       owner after the font leaves the library (server/assetOwner.ts) */
+    const asset = await storeAsset(buf, info, {
+      ownerId: user.id,
+      workspaceId: workspaceId ?? undefined,
+      uploadedBy: user.name,
+    })
     const row: FontRow = {
       id: nanoid(10),
-      workspaceId: 'workspaceId' in scope ? scope.workspaceId : null,
+      workspaceId,
       ownerId: user.id,
       family: info.family,
       weight: info.weight,
@@ -170,18 +177,9 @@ async function removeRow(id: string): Promise<void> {
   rows.delete(id)
 }
 
-/** The workspace whose library holds the font file `assetId`: undefined for
- *  a personal font, a font no longer in any library, or (never expected) one
- *  file in two workspaces' libraries, so a caller never has to guess. */
-export function fontWorkspaceIdForAsset(assetId: string): string | undefined {
-  const workspaces = new Set<string | null>()
-  for (const row of rows.values()) if (row.assetId === assetId) workspaces.add(row.workspaceId)
-  const [only] = workspaces
-  return workspaces.size === 1 && only ? only : undefined
-}
-
 /** Remove a font from a library. Frames that already load it keep the face
- *  (the asset is immutable); the font just stops being offered. */
+ *  (the asset is immutable, and keeps the workspace it was uploaded to); the
+ *  font just stops being offered. */
 export async function deleteFont(id: string, userId: string): Promise<boolean> {
   const row = rows.get(id)
   if (!row) return false

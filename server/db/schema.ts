@@ -448,6 +448,10 @@ export const assets = pgTable(
     id: text('id').primaryKey(),
     canvasId: text('canvas_id'),
     ownerId: text('owner_id'),
+    /** the workspace whose font library a font file was uploaded to, kept
+     *  after the font leaves the library so frames still loading it keep an
+     *  owner (server/assetOwner.ts); null for everything else */
+    workspaceId: text('workspace_id'),
     mime: text('mime').notNull(),
     ext: text('ext').notNull(),
     size: integer('size').notNull(),

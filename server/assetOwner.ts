@@ -1,6 +1,5 @@
 import { assetHome } from './assets.ts'
 import { isCurrentAvatar } from './avatars.ts'
-import { fontWorkspaceIdForAsset } from './fonts.ts'
 import { getWorkspace, isWorkspaceMember, workspaceIdsFor } from './workspaces.ts'
 import { outsideZabokaScope } from '../zaboka/workspaceScope.ts'
 
@@ -28,16 +27,17 @@ export async function assetOwner(
   return workspaceId ? { workspaceId } : undefined
 }
 
-/** A library font names its library's workspace. A profile photo names the
+/** A library font names its library's workspace, the one recorded on the
+ *  file when it was uploaded, so it still answers once the font has left the
+ *  library (a frame may load it yet). A profile photo names the
  *  one workspace its owner shares with the caller (the request's Zaboka scope
  *  when it has one); none, or several, is no answer. */
 async function canvaslessWorkspaceId(
   assetId: string,
-  home: { ownerId: string | null; ext: string },
+  home: { ownerId: string | null; workspaceId: string | null; ext: string },
   callerId: string,
 ): Promise<string | undefined> {
-  const fontWorkspace = fontWorkspaceIdForAsset(assetId)
-  if (fontWorkspace) return visibleWorkspace(fontWorkspace, callerId) ? fontWorkspace : undefined
+  if (home.workspaceId) return visibleWorkspace(home.workspaceId, callerId) ? home.workspaceId : undefined
   if (!home.ownerId || !(await isCurrentAvatar(home.ownerId, assetId, home.ext))) return undefined
   const shared = workspaceIdsFor(home.ownerId).filter((id) => visibleWorkspace(id, callerId))
   return shared.length === 1 ? shared[0] : undefined
