@@ -7,6 +7,7 @@ import { Client as McpClient } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { Client, freePort, startServer, type Server } from './harness.ts'
 import { startDoor, type Door } from './zabokaDoor.ts'
+import { doopWorkspaceIdFor } from '../zaboka/workspaceScope.ts'
 
 /* Zaboka workspace scoping (zaboka/WORKSPACES.md): one Doop account, the one the door signs in as,
    works for several Zaboka workspaces. A request naming workspace B must not see, change, copy or
@@ -759,6 +760,111 @@ describe('with ZABOKA_REQUIRE_WORKSPACE=true on the door', () => {
     expect((await fetch(`${base()}/healthz`)).status).toBe(200)
     for (const address of ['/assets/missing.js', '/favicon.ico', '/i/missing.png', '/a/missing']) {
       expect((await fetch(`${base()}${address}`)).status, address).not.toBe(403)
+    }
+    /* an agent curls an upload ticket with no header; the ticket is the capability */
+    const upload = await fetch(`${base()}/u/no-such-ticket`, { method: 'PUT', body: 'bytes' })
+    expect(upload.status).toBe(410)
+  })
+
+  /* The requests Zaboka's Design sends (Zaboka: packages/zaboka-design/server/{address,scope,browser,archive}.ts):
+     the scope header with a percent-encoded name on every call and WebSocket upgrade, agents at
+     /mcp/w/<encoded id>, and the archive after a workspace is deleted. */
+  it('serves the request shapes Zaboka sends', async () => {
+    const zaboka = 'zbk:design@one'
+    const named = { ...scope(zaboka, 'Design · One'), accept: 'application/json' }
+    const doopId = doopWorkspaceIdFor(zaboka)
+
+    /* opening Design: the derived workspace, made on first sight */
+    const opened = await fetch(`${base()}/api/workspaces/${encodeURIComponent(doopId)}`, { headers: named })
+    expect(opened.status).toBe(200)
+    expect(opened.headers.get('x-zaboka-workspace-scope')).toBe(doopId)
+    expect((await json<{ name: string }>(opened)).name).toBe('Design · One')
+
+    const made = await json<Canvas>(
+      await fetch(`${base()}/api/canvases`, {
+        method: 'POST',
+        headers: { ...named, 'content-type': 'application/json' },
+        body: JSON.stringify({ name: 'Zaboka shape' }),
+      }),
+    )
+    expect(made.workspaceId).toBe(doopId)
+    const other = await json<Canvas>(
+      await fetch(`${base()}/api/canvases`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...scope('zbk-other') },
+        body: JSON.stringify({ name: 'Elsewhere' }),
+      }),
+    )
+    const listing = await json<Canvas[]>(await fetch(`${base()}/api/canvases`, { headers: named }))
+    expect(listing.map((c) => c.id)).toEqual([made.id])
+    expect((await fetch(`${base()}/api/canvases/${other.id}`, { headers: named })).status).toBe(404)
+
+    /* the embedded browser's WebSocket: the header only, no cookie of the page's */
+    const window = new Client(server)
+    expect(await join(window, zaboka, made.id, port)).toEqual({ kind: 'init' })
+    expect(await join(window, zaboka, other.id, port)).toEqual({ kind: 'closed', code: 4404 })
+
+    /* the Design agent's tools */
+    const agent = await mcpFor(new URL(`/mcp/w/${encodeURIComponent(zaboka)}`, base()), {})
+    try {
+      expect(await listed(agent)).toEqual([made.id])
+      expect((await call(agent, 'get_canvas', { canvas_id: other.id })).isError).toBe(true)
+    } finally {
+      await agent.close()
+    }
+
+    /* deleting the workspace archives it; a second call and one Doop never saw are harmless */
+    const archive = (id: string) =>
+      fetch(`${base()}/api/zaboka/archive-workspace`, {
+        method: 'POST',
+        headers: { ...scope(id, 'Design · One'), accept: 'application/json', 'content-type': 'application/json' },
+        body: JSON.stringify({ dryRun: false }),
+      })
+    const archived = await archive(zaboka)
+    expect(archived.status).toBe(200)
+    expect(await json<{ changed: boolean; canvases: unknown[] }>(archived)).toMatchObject({
+      changed: true,
+      canvases: [{ id: made.id }],
+    })
+    expect(await json<{ changed: boolean }>(await archive(zaboka))).toMatchObject({ changed: false })
+    expect((await archive('zbk-never-seen')).status).toBe(404)
+    expect((await fetch(`${base()}/api/canvases`, { headers: named })).status).toBe(410)
+    expect((await local.get(`/api/canvases/${made.id}`)).status).toBe(404)
+  })
+
+  it('passes the deploy health check without making its throwaway workspace', async () => {
+    /* zaboka/deploy.mjs healthy(): the page, the session and MCP initialize, each naming it */
+    const health = { 'x-zaboka-workspace': 'doop-deploy-health' }
+    const page = await fetch(`${base()}/`, { headers: health })
+    expect(page.status).toBe((await fetch(`http://127.0.0.1:${server.port}/`)).status)
+    const session = await json<{ session?: unknown } | null>(
+      await fetch(`${base()}/api/auth/get-session`, { headers: health }),
+    )
+    expect(session?.session).toBeTruthy()
+    const mcp = await fetch(`${base()}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...health },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'doop-deploy', version: '1' } },
+      }),
+    })
+    expect(mcp.ok).toBe(true)
+    expect((await local.get(`/api/workspaces/${doopWorkspaceIdFor('doop-deploy-health')}`)).status).toBe(404)
+    expect((await local.get(`/api/workspaces/${doopWorkspaceIdFor('strict_one')}`)).status).toBe(200)
+  })
+
+  it('runs the assign and archive scripts against it', () => {
+    for (const script of ['assign-workspace.mjs', 'archive-workspace.mjs']) {
+      const done = spawnSync(
+        process.execPath,
+        [path.join(ROOT, 'zaboka', script), 'strict_scripts', '--dry-run', '--door', base()],
+        { encoding: 'utf8' },
+      )
+      /* the assign run makes the workspace, so the archive run finds it */
+      expect(done.status, `${script}: ${done.stderr}`).toBe(0)
     }
   })
 })
