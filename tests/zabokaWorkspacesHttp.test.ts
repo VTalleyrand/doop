@@ -1,13 +1,12 @@
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { spawn, spawnSync } from 'node:child_process'
 import { createServer, type Server as HttpServer } from 'node:http'
-import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import WebSocket from 'ws'
 import { Client as McpClient } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { Client, freePort, startServer, type Server } from './harness.ts'
+import { startDoor, type Door } from './zabokaDoor.ts'
 
 /* Zaboka workspace scoping (zaboka/WORKSPACES.md): one Doop account, the one the door signs in as,
    works for several Zaboka workspaces. A request naming workspace B must not see, change, copy or
@@ -499,36 +498,22 @@ describe('archiving a workspace', () => {
 })
 
 describe('through the door', () => {
+  let door: Door
   let secrets: string
-  let door: ChildProcess
-  const doorBase = () => `http://127.0.0.1:${doorPort}`
+  const doorBase = () => door.base
 
   beforeAll(async () => {
-    secrets = mkdtempSync(path.join(tmpdir(), 'doop-door-'))
-    writeFileSync(
-      path.join(secrets, 'account.json'),
-      JSON.stringify({ email: 'local@zaboka.test', password: 'password12345' }),
-    )
-    writeFileSync(path.join(secrets, 'agent-key'), agentKey)
-    door = spawn(process.execPath, [path.join(ROOT, 'zaboka/door.mjs')], {
-      env: { ...process.env, DOOP_DOOR_SECRETS: secrets, DOOR_PORT: String(doorPort), DOOP_PORT: String(server.port) },
-      stdio: 'ignore',
+    door = await startDoor({
+      doopPort: server.port,
+      port: doorPort,
+      email: 'local@zaboka.test',
+      password: 'password12345',
+      agentKey,
     })
-    const until = Date.now() + 20_000
-    for (;;) {
-      const session = await fetch(`${doorBase()}/api/auth/get-session`)
-        .then((r) => r.json() as Promise<{ session?: unknown } | null>)
-        .catch(() => null)
-      if (session?.session) break
-      if (Date.now() > until) throw new Error('the door did not open')
-      await new Promise((done) => setTimeout(done, 100))
-    }
+    secrets = door.secrets
   }, 30_000)
 
-  afterAll(() => {
-    door?.kill()
-    if (secrets) rmSync(secrets, { recursive: true, force: true })
-  })
+  afterAll(() => door?.stop())
 
   it('scopes MCP by its /mcp/w/<id> path, whatever header the caller adds', async () => {
     const alpha = await json<Canvas>(
@@ -692,10 +677,9 @@ describe('through the door', () => {
 })
 
 describe('with ZABOKA_REQUIRE_WORKSPACE=true on the door', () => {
-  let secrets: string
-  let door: ChildProcess
+  let door: Door
   let port: number
-  const base = () => `http://127.0.0.1:${port}`
+  const base = () => door.base
   const refusal = { error: 'zaboka_workspace_required' }
 
   /** The status a WebSocket upgrade through the door gets, or 101 when it opens. */
@@ -715,38 +699,17 @@ describe('with ZABOKA_REQUIRE_WORKSPACE=true on the door', () => {
     })
 
   beforeAll(async () => {
-    secrets = mkdtempSync(path.join(tmpdir(), 'doop-door-'))
-    writeFileSync(
-      path.join(secrets, 'account.json'),
-      JSON.stringify({ email: 'local@zaboka.test', password: 'password12345' }),
-    )
-    writeFileSync(path.join(secrets, 'agent-key'), agentKey)
-    port = await freePort()
-    door = spawn(process.execPath, [path.join(ROOT, 'zaboka/door.mjs')], {
-      env: {
-        ...process.env,
-        DOOP_DOOR_SECRETS: secrets,
-        DOOR_PORT: String(port),
-        DOOP_PORT: String(server.port),
-        ZABOKA_REQUIRE_WORKSPACE: 'true',
-      },
-      stdio: 'ignore',
+    door = await startDoor({
+      doopPort: server.port,
+      email: 'local@zaboka.test',
+      password: 'password12345',
+      agentKey,
+      requireWorkspace: true,
     })
-    const until = Date.now() + 20_000
-    for (;;) {
-      const session = await fetch(`${base()}/api/auth/get-session`, { headers: scope('strict_one') })
-        .then((r) => r.json() as Promise<{ session?: unknown } | null>)
-        .catch(() => null)
-      if (session?.session) break
-      if (Date.now() > until) throw new Error('the strict door did not open')
-      await new Promise((done) => setTimeout(done, 100))
-    }
+    port = door.port
   }, 30_000)
 
-  afterAll(() => {
-    door?.kill()
-    if (secrets) rmSync(secrets, { recursive: true, force: true })
-  })
+  afterAll(() => door?.stop())
 
   it('refuses plain /mcp, unscoped /api, the page and the socket with 403', async () => {
     const mcp = await fetch(`${base()}/mcp`, {
