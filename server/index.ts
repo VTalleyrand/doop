@@ -107,6 +107,7 @@ import * as billing from './billing.ts'
 import * as demo from './demo.ts'
 import { db, initDb } from './db/index.ts'
 import { resealSecrets } from './secretBackfill.ts'
+import { backfillRemovedFontWorkspaces } from './fontWorkspaceBackfill.ts'
 import { encryptionConfigured } from './secretBox.ts'
 import * as authSchema from './db/auth-schema.ts'
 import * as persist from './db/persist.ts'
@@ -231,8 +232,18 @@ seed()
    is ever deleted; asset_refs is the ledger any future cleanup would be
    built on. */
 reconcileAssetRefs()
-  .then((n) => n && console.log(`[assets] reconciled ${n} asset ref(s)`))
-  .catch((e) => console.error('[assets] reconcile failed', e))
+  .then(async (n) => {
+    if (n) console.log(`[assets] reconciled ${n} asset ref(s)`)
+    /* font files removed from a library before they kept their workspace get
+       the one workspace whose frames load them, read from the refs just
+       rebuilt; idempotent, so every boot runs it and a second finds nothing */
+    const { assigned, ambiguous, unreferenced } = await backfillRemovedFontWorkspaces(db)
+    if (assigned || ambiguous || unreferenced)
+      console.log(
+        `[fonts] removed font workspaces: ${assigned} assigned, ${ambiguous} ambiguous, ${unreferenced} unreferenced`,
+      )
+  })
+  .catch((e) => console.error('[assets] reconcile or font workspace backfill failed', e))
 /* image descriptions for agents: recover the backlog and listen for new assets. */
 void imageDescriptions.startImageDescriptions(broadcast)
 
