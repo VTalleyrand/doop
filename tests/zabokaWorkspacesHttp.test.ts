@@ -407,6 +407,15 @@ describe('through the door', () => {
     expect(await join(socket, null, alpha.id, doorPort)).toEqual({ kind: 'init' })
   })
 
+  it('answers unscoped requests as before while ZABOKA_REQUIRE_WORKSPACE is off', async () => {
+    expect((await fetch(`${doorBase()}/api/canvases`)).status).toBe(200)
+    /* the harness serves no built page: the door passes on whatever Doop answers for it */
+    const direct = (await fetch(`http://127.0.0.1:${server.port}/`)).status
+    expect((await fetch(`${doorBase()}/`)).status).toBe(direct)
+    const agent = await mcpFor(new URL('/mcp', doorBase()), {})
+    await agent.close()
+  })
+
   it('moves the local account’s unfiled canvases with zaboka/assign-workspace.mjs', () => {
     const run = (...args: string[]) => {
       const done = spawnSync(
@@ -463,6 +472,115 @@ describe('through the door', () => {
     } finally {
       second.kill()
       unscoped.close()
+    }
+  })
+})
+
+describe('with ZABOKA_REQUIRE_WORKSPACE=true on the door', () => {
+  let secrets: string
+  let door: ChildProcess
+  let port: number
+  const base = () => `http://127.0.0.1:${port}`
+  const refusal = { error: 'zaboka_workspace_required' }
+
+  /** The status a WebSocket upgrade through the door gets, or 101 when it opens. */
+  const upgrade = (headers: Record<string, string>) =>
+    new Promise<number>((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers })
+      ws.on('open', () => {
+        ws.close()
+        resolve(101)
+      })
+      ws.on('unexpected-response', (_req, res) => {
+        resolve(res.statusCode ?? 0)
+        res.resume()
+        ws.terminate()
+      })
+      ws.on('error', () => {})
+    })
+
+  beforeAll(async () => {
+    secrets = mkdtempSync(path.join(tmpdir(), 'doop-door-'))
+    writeFileSync(
+      path.join(secrets, 'account.json'),
+      JSON.stringify({ email: 'local@zaboka.test', password: 'password12345' }),
+    )
+    writeFileSync(path.join(secrets, 'agent-key'), agentKey)
+    port = await freePort()
+    door = spawn(process.execPath, [path.join(ROOT, 'zaboka/door.mjs')], {
+      env: {
+        ...process.env,
+        DOOP_DOOR_SECRETS: secrets,
+        DOOR_PORT: String(port),
+        DOOP_PORT: String(server.port),
+        ZABOKA_REQUIRE_WORKSPACE: 'true',
+      },
+      stdio: 'ignore',
+    })
+    const until = Date.now() + 20_000
+    for (;;) {
+      const session = await fetch(`${base()}/api/auth/get-session`, { headers: scope('strict_one') })
+        .then((r) => r.json() as Promise<{ session?: unknown } | null>)
+        .catch(() => null)
+      if (session?.session) break
+      if (Date.now() > until) throw new Error('the strict door did not open')
+      await new Promise((done) => setTimeout(done, 100))
+    }
+  }, 30_000)
+
+  afterAll(() => {
+    door?.kill()
+    if (secrets) rmSync(secrets, { recursive: true, force: true })
+  })
+
+  it('refuses plain /mcp, unscoped /api, the page and the socket with 403', async () => {
+    const mcp = await fetch(`${base()}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+    })
+    expect(mcp.status).toBe(403)
+    expect(await mcp.json()).toMatchObject(refusal)
+    for (const address of ['/api/canvases', '/api/auth/get-session', '/', '/c/anything']) {
+      const res = await fetch(`${base()}${address}`, { redirect: 'manual' })
+      expect(res.status, address).toBe(403)
+      expect(await res.json(), address).toMatchObject(refusal)
+    }
+    expect(await upgrade({})).toBe(403)
+  })
+
+  it('lets scoped requests through: the /mcp/w/<id> path, the header and the page cookie', async () => {
+    const made = await json<Canvas>(
+      await fetch(`${base()}/api/canvases`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...scope('strict_one') },
+        body: JSON.stringify({ name: 'Strict' }),
+      }),
+    )
+    expect(made.workspaceId).toMatch(/^zaboka-/)
+    const agent = await mcpFor(new URL('/mcp/w/strict_one', base()), {})
+    try {
+      expect(await listed(agent)).toEqual([made.id])
+    } finally {
+      await agent.close()
+    }
+    const handoff = await fetch(`${base()}/c/${made.id}?zaboka-workspace=strict_one`, { redirect: 'manual' })
+    expect(handoff.status).toBe(302)
+    const cookie = handoff.headers
+      .getSetCookie()
+      .map((line) => line.split(';')[0])
+      .join('; ')
+    const page = await fetch(`${base()}/c/${made.id}`, { headers: { Cookie: cookie } })
+    expect(page.status).toBe((await fetch(`http://127.0.0.1:${server.port}/c/${made.id}`)).status)
+    expect((await fetch(`${base()}/api/canvases/${made.id}`, { headers: { Cookie: cookie } })).status).toBe(200)
+    expect(await upgrade({ Cookie: cookie })).toBe(101)
+    expect(await upgrade(scope('strict_one'))).toBe(101)
+  })
+
+  it('keeps health checks, the built app’s files and the public /i/ and /a/ routes open', async () => {
+    expect((await fetch(`${base()}/healthz`)).status).toBe(200)
+    for (const address of ['/assets/missing.js', '/favicon.ico', '/i/missing.png', '/a/missing']) {
+      expect((await fetch(`${base()}${address}`)).status, address).not.toBe(403)
     }
   })
 })
