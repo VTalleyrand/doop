@@ -112,7 +112,14 @@ import * as authSchema from './db/auth-schema.ts'
 import * as persist from './db/persist.ts'
 import { handleMcpRequest } from './mcp.ts'
 import { RendererBusyError } from './renderBrowser.ts'
-import { getAsset, reconcileAssetRefs, beginTicketUpload, endTicketUpload, createAsset } from './assets.ts'
+import {
+  assetCanvasId,
+  getAsset,
+  reconcileAssetRefs,
+  beginTicketUpload,
+  endTicketUpload,
+  createAsset,
+} from './assets.ts'
 import * as ingest from './ingest.ts'
 import * as agentKeys from './agentKeys.ts'
 import * as backgrounds from './backgrounds.ts'
@@ -3232,6 +3239,25 @@ app.get('/api/feedback/:id', (req, res) => {
   res.json({ id: found.id, taskId: found.taskId, canvasId })
 })
 
+/* Owner lookups for the files /a/<id>.<ext> and /i/<id>.<ext> serve: the
+   canvas an uploaded asset belongs to, and the canvas of the frame an image
+   renders. Read-only; unknown and not viewable are the same 404. */
+app.get('/api/assets/:id/owner', async (req, res, next) => {
+  try {
+    const projectId = viewableCanvasId(req, await assetCanvasId(req.params.id))
+    if (!projectId) return res.status(404).json({ error: 'asset not found' })
+    res.json({ projectId })
+  } catch (error) {
+    next(error)
+  }
+})
+
+app.get('/api/images/:id/owner', (req, res) => {
+  const projectId = viewableCanvasId(req, store.getFrame(req.params.id)?.canvasId)
+  if (!projectId) return res.status(404).json({ error: 'image not found' })
+  res.json({ projectId })
+})
+
 app.post('/api/tasks/:id/feedback', async (req, res) => {
   const canvasId = actions.taskCanvasId(req.params.id)
   if (!canvasId) return res.status(404).json({ error: 'task not found' })
@@ -3547,6 +3573,9 @@ wss.on('connection', (ws, upgradeReq) => {
         broadcast(canvasId, { type: 'editing', clientId: presence.clientId, frameId: msg.frameId }, presence.clientId)
         break
       case 'frame:drag':
+        /* only a frame of the canvas this socket joined: an unknown frame or
+           another canvas's is dropped, never relayed into this room */
+        if (store.getFrame(msg.frameId)?.canvasId !== canvasId) break
         broadcast(
           canvasId,
           {
