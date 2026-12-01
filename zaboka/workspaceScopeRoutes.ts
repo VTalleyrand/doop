@@ -1,7 +1,8 @@
 /**
  * The HTTP side of the Zaboka workspace scope (zaboka/WORKSPACES.md, zaboka/workspaceScope.ts):
  * the middleware that opens the scope for a request, the /api gate that answers a canvas outside
- * it as a missing one, and the one-off move of unfiled canvases into a scope.
+ * it as a missing one, the one-off move of unfiled canvases into a scope, and adopting an old
+ * workspace into one (zaboka/adoptWorkspace.ts).
  *
  * server/index.ts mounts these at marked seams; nothing here runs unless ZABOKA_WORKSPACES=true
  * and the request names a workspace.
@@ -12,6 +13,7 @@ import { db } from '../server/db/index.ts'
 import { store } from '../server/store.ts'
 import * as workspaces from '../server/workspaces.ts'
 import * as actions from '../server/actions.ts'
+import { AdoptRefusal, adoptWorkspace } from './adoptWorkspace.ts'
 import {
   activeScope,
   isArchivedZabokaWorkspace,
@@ -142,6 +144,9 @@ export const zabokaScopeGate: express.RequestHandler = (req, res, next) => {
   if (!zabokaWorkspacesEnabled()) return next()
   const [, kind, id, sub] = req.path.split('/')
   const scope = activeScope()
+  /* adopting needs a target, and only a scope names one */
+  if (!scope && kind === 'zaboka' && id === 'adopt-workspace' && req.method === 'POST')
+    return res.status(400).json({ error: 'name the workspace to adopt into with X-Zaboka-Workspace' })
   /* unscoped, only an archived workspace's canvases are hidden */
   if (!scope) return hiddenCanvas(kind, id) ? notFound(res, MISSING[kind!] ?? 'not found') : next()
   const userId = req.user!.id
@@ -153,6 +158,8 @@ export const zabokaScopeGate: express.RequestHandler = (req, res, next) => {
 
   if (kind === 'zaboka' && id === 'assign-workspace' && req.method === 'POST')
     return void assignUnfiled(req, res, workspaceId)
+  if (kind === 'zaboka' && id === 'adopt-workspace' && req.method === 'POST')
+    return void adopt(req, res, workspaceId).catch(next)
   if (kind && OUTSIDE_EVERY_SCOPE.has(kind)) return notFound(res, 'not found')
   /* a desktop Claude Code runner takes the account's work on every canvas: not one scope's */
   if (kind === 'local-agent' && id && LOCAL_RUNNER.has(id)) return notFound(res, 'not found')
@@ -196,6 +203,23 @@ function assignUnfiled(req: express.Request, res: express.Response, workspaceId:
     dryRun,
     moved: unfiled.map((canvas) => ({ id: canvas.id, name: canvas.name })),
   })
+}
+
+/**
+ * POST /api/zaboka/adopt-workspace { from, dryRun? } (zaboka/adoptWorkspace.ts): moves an old
+ * workspace of this user's into the scope's, and archives it. A `from` that is missing, someone
+ * else's or the scope itself is 404 like any workspace this user cannot see; another Zaboka
+ * workspace's scope is 409.
+ */
+async function adopt(req: express.Request, res: express.Response, workspaceId: string) {
+  const from: unknown = req.body?.from
+  if (typeof from !== 'string' || !from) return void res.status(400).json({ error: 'from must be a workspace id' })
+  try {
+    res.json(await adoptWorkspace({ from, to: workspaceId, userId: req.user!.id, dryRun: req.body?.dryRun === true }))
+  } catch (error) {
+    if (!(error instanceof AdoptRefusal)) throw error
+    res.status(error.status).json({ error: error.message })
+  }
 }
 
 /* ---- archiving: hidden and kept, never deleted ---- */

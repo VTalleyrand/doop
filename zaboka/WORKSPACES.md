@@ -164,6 +164,45 @@ second run finds nothing left to move. It goes through the door, so the door mus
 calls `POST /api/zaboka/assign-workspace` with `{ dryRun }` and the scope headers. Canvases with no
 owner, and canvases already in another workspace, are left where they are.
 
+## Adopting an old workspace
+
+    POST /api/zaboka/adopt-workspace   X-Zaboka-Workspace: <id>   { "from": "<old Doop workspace id>", "dryRun": false }
+
+Zaboka's Design used to make a Doop workspace of its own for each Zaboka workspace. The scope's
+derived workspace is now the only one, so this moves everything of such an old workspace into it,
+then archives the old one. It answers
+`{ from, to, dryRun, moved: { canvases, fonts, assets, agents, agentOverrides } }`, `to` being the
+scope's Doop workspace. `dryRun: true` counts and changes nothing.
+
+- **Who.** The header names the target; without one the answer is `400`. Both workspaces must be
+  owned by the caller (the door's local account). A `from` that is missing, someone else's, or the
+  target itself is `404` `workspace not found`, the answer any workspace the caller cannot see
+  gets. A `from` that is itself a scope (a `zaboka-` id) is `409`: one Zaboka workspace's designs
+  are not merged into another's this way.
+- **What moves.** Every canvas of `from` (frames, comments, tasks, versions, components, tokens
+  and everything else keyed to a canvas follow it); the font library's rows, with their asset ids,
+  so a frame that loads a face keeps loading the same file; the asset rows the workspace holds
+  rather than a canvas (library font files, `assets.workspace_id`); custom agents; and changes to
+  the built-in agents (`agent_overrides`). Profile photos belong to an account, not a workspace,
+  and stay as they are. Workspace members, invites and settings stay with `from`.
+- **Nothing is overwritten.** A canvas named like one already in the target becomes `Name (2)`. A
+  font family with a face (weight and style) the target already has is renamed whole,
+  `Brand Sans (2)`; a family with no face in common joins the target's family. A custom agent
+  whose handle or name is taken becomes `critic2` / `Critic (2)`. A built-in agent the target has
+  already changed keeps the target's change, and the old change stays with the archived `from`.
+- **One transaction.** Every row moves in one database transaction, `from` archived in it too
+  (see "Archiving a workspace"); Doop's memory follows once it has committed, and open canvases are
+  sent their new team. Adoptions run one at a time.
+- **Idempotent.** A second run finds `from` empty and answers the same shape with zero counts.
+  Nothing is deleted: `from` is archived, so unarchiving it would show an empty workspace.
+
+Limits: a moved frame's CSS still names a family by its old name and carries its own
+`@font-face` rules, so it keeps rendering the moved file; a later write of that frame may also add
+the target's face of that family name. A moved custom agent whose handle was suffixed no longer
+answers to the old `@handle` on the moved canvases. A team may end up with more than the 20 custom
+agents a team can create; nothing is removed, but no more can be added until some are. The
+endpoint is called directly; there is no script for it.
+
 ## Where it sits
 
 The checks sit where Doop already decides access, so no route needs its own check. The request's
@@ -172,7 +211,8 @@ scope rides an `AsyncLocalStorage`.
 - `zaboka/workspaceScope.ts` handles the header, the mapping and the scope itself. It is pure, so
   `access.ts` and `workspaces.ts` can import it.
 - `zaboka/workspaceScopeRoutes.ts` holds the request middleware, the `/api` gate, creating the
-  workspace on first sight, the move endpoint, and archiving.
+  workspace on first sight, the move and adopt endpoints, and archiving.
+- `zaboka/adoptWorkspace.ts` plans and makes an adoption (above).
 - `zaboka/door.mjs` handles the path rewrite, the cookie handoff, header precedence, refusing
   unconfirmed answers, and requiring a workspace when switched on.
 
@@ -192,8 +232,8 @@ as it always has.
 
 Tests: `tests/zabokaWorkspacesHttp.test.ts` runs a real server and the real door. It covers two
 scopes over REST, the room and MCP, ids from another workspace in a body or query, the door's path,
-cookie and fail-closed handling, the require switch, archiving and unarchiving, the move and archive
-scripts, unscoped requests, and a server without the flag. `tests/zabokaFramedBrowser.test.ts`
+cookie and fail-closed handling, the require switch, archiving and unarchiving, adopting an old
+workspace (refusals, dry run, the move, a rerun and a restart), the move and archive scripts, unscoped requests, and a server without the flag. `tests/zabokaFramedBrowser.test.ts`
 frames the door in Chrome (see "Framing"). `tests/zabokaDoor.ts` starts the door for both.
 
 ## Limits
