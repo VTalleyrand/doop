@@ -217,6 +217,14 @@ export async function imagesForFrames(frameIds: string[]): Promise<Map<string, F
   return images
 }
 
+/** The canvas an asset was uploaded to, read from its row alone (no bytes);
+ *  undefined for an unknown id and for one stored without a canvas (a
+ *  library font, a profile photo). */
+export async function assetCanvasId(id: string): Promise<string | undefined> {
+  const [row] = await db.select({ canvasId: t.assets.canvasId }).from(t.assets).where(eq(t.assets.id, id))
+  return row?.canvasId ?? undefined
+}
+
 export async function getAsset(id: string, signal?: AbortSignal): Promise<{ meta: AssetMeta; buf: Buffer } | null> {
   const [row] = await db.select().from(t.assets).where(eq(t.assets.id, id))
   if (!row) return null
