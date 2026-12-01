@@ -1098,3 +1098,12 @@ export const instanceSettings = pgTable('instance_settings', {
   updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
   updatedBy: text('updated_by'),
 })
+
+/** When a migration actually ran on this database (epoch ms), for the few that
+ *  later code must know about. drizzle's own `__drizzle_migrations.created_at`
+ *  is the journal's generation time, not this. Written by the migration that
+ *  needs it; a missing row means the time is unknown. */
+export const migrationMarks = pgTable('migration_marks', {
+  name: text('name').primaryKey(),
+  appliedAt: bigint('applied_at', { mode: 'number' }).notNull(),
+})

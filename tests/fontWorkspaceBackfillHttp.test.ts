@@ -3,7 +3,7 @@ import { PGlite } from '@electric-sql/pglite'
 import { afterAll, beforeAll, expect, it, vi } from 'vitest'
 import type { Canvas } from '../shared/types'
 import type { CustomFont } from '../shared/fonts.ts'
-import { FONT_WORKSPACE_RECORDED_SINCE } from '../server/fontWorkspaceBackfill.ts'
+import { FONT_WORKSPACE_FIX_MARK } from '../server/fontWorkspaceBackfill.ts'
 import { Client, startServer, type Server } from './harness.ts'
 import { woff2 } from './fontFiles.ts'
 
@@ -41,14 +41,17 @@ async function frameLoading(client: Client, workspaceId: string, urls: string[])
   expect((await client.post(`/api/canvases/${canvas.id}/frames`, { name: 'Hero', html })).status).toBe(200)
 }
 
-/** what a font removed before the fix looks like: no workspace, an old row */
+/** what a font removed before the fix looks like: no workspace, a row older
+ *  than when the fix was applied on this database */
 async function forgetWorkspaces(dataDir: string, ids: string[]) {
   const pg = new PGlite(path.join(dataDir, 'data', 'pg'))
   try {
-    await pg.query('UPDATE assets SET workspace_id = NULL, created_at = $1 WHERE id = ANY($2)', [
-      FONT_WORKSPACE_RECORDED_SINCE - 1000,
-      ids,
+    const mark = await pg.query<{ applied_at: string }>('SELECT applied_at FROM migration_marks WHERE name = $1', [
+      FONT_WORKSPACE_FIX_MARK,
     ])
+    const appliedAt = Number(mark.rows[0]?.applied_at)
+    expect(appliedAt).toBeGreaterThan(0)
+    await pg.query('UPDATE assets SET workspace_id = NULL, created_at = $1 WHERE id = ANY($2)', [appliedAt - 1000, ids])
   } finally {
     await pg.close()
   }
