@@ -3208,6 +3208,30 @@ app.post('/api/canvases/:canvasId/cards/:id/stop', (req, res) => {
   res.json(card)
 })
 
+/** The canvas `canvasId` names when the caller may at least view it, else
+ *  undefined: for an owner lookup, where a canvas the caller cannot see must
+ *  look the same as an id that does not exist. */
+function viewableCanvasId(req: express.Request, canvasId: string | undefined): string | undefined {
+  const canvas = canvasId ? visibleInZabokaScope(store.getCanvas(canvasId)) : undefined // Zaboka seam
+  const role = canvas && canvasRole(req.user!.id, canvas)
+  return canvas && role && roleAllows(role, 'view') ? canvas.id : undefined
+}
+
+/* Owner lookups: which canvas a task or feedback id belongs to, read-only.
+   An unknown id and one on a canvas the caller cannot view are the same 404. */
+app.get('/api/tasks/:id', (req, res) => {
+  const canvasId = viewableCanvasId(req, actions.taskCanvasId(req.params.id))
+  if (!canvasId) return res.status(404).json({ error: 'task not found' })
+  res.json({ id: req.params.id, canvasId })
+})
+
+app.get('/api/feedback/:id', (req, res) => {
+  const found = actions.findFeedback(req.params.id)
+  const canvasId = viewableCanvasId(req, found?.canvasId)
+  if (!found || !canvasId) return res.status(404).json({ error: 'feedback not found' })
+  res.json({ id: found.id, taskId: found.taskId, canvasId })
+})
+
 app.post('/api/tasks/:id/feedback', async (req, res) => {
   const canvasId = actions.taskCanvasId(req.params.id)
   if (!canvasId) return res.status(404).json({ error: 'task not found' })
