@@ -444,6 +444,13 @@ data-doop-webfonts>` for the roster families the frame names and does not load i
 - drizzle-orm 0.45.2 + drizzle-kit - schema in `server/db/schema.ts` and
   `server/db/auth-schema.ts`; migrations generated via `npx drizzle-kit generate` into
   `server/db/migrations`, applied at boot by `server/db/index.ts` (never by drizzle-kit itself).
+  drizzle runs every pending migration in one transaction and stores each one's journal `when` as
+  `__drizzle_migrations.created_at`, never when it ran; code that needs the applied time reads
+  `migration_marks` (migration 0061), which a migration writes for itself. 0061 marks 0060 only
+  when 0060's row was written in the same transaction (its `xmin`), so a database that applied
+  0060 earlier has no mark, and the startup font workspace backfill
+  (`server/fontWorkspaceBackfill.ts`, cutoff = that mark) assigns nothing there. Tests:
+  `migrationMarks.test.ts`, `fontWorkspaceBackfill.test.ts`.
 - `@electric-sql/pglite` 0.5.4 - embedded Postgres so `bun run dev` works with zero external
   services.
 - Write boundary (`server/journal.ts`): every operation is one transaction over the in-memory
