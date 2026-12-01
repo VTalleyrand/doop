@@ -3573,6 +3573,9 @@ wss.on('connection', (ws, upgradeReq) => {
         broadcast(canvasId, { type: 'editing', clientId: presence.clientId, frameId: msg.frameId }, presence.clientId)
         break
       case 'frame:drag':
+        /* only a frame of the canvas this socket joined: an unknown frame or
+           another canvas's is dropped, never relayed into this room */
+        if (store.getFrame(msg.frameId)?.canvasId !== canvasId) break
         broadcast(
           canvasId,
           {
