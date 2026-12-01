@@ -129,6 +129,9 @@ const MISSING: Record<string, string> = {
 
 /** Areas that reach past one workspace and that local Design does not use. */
 const OUTSIDE_EVERY_SCOPE = new Set(['admin', 'community', 'automations'])
+/** The local runner's claim, result and stop (server/localAgent.ts), whose runs carry their canvas
+ *  in the run rather than in the path. */
+const LOCAL_RUNNER = new Set(['poll', 'finish', 'stop'])
 
 /**
  * Behind the session gate: a scoped request sees one workspace. Anything naming a canvas outside
@@ -151,6 +154,8 @@ export const zabokaScopeGate: express.RequestHandler = (req, res, next) => {
   if (kind === 'zaboka' && id === 'assign-workspace' && req.method === 'POST')
     return void assignUnfiled(req, res, workspaceId)
   if (kind && OUTSIDE_EVERY_SCOPE.has(kind)) return notFound(res, 'not found')
+  /* a desktop Claude Code runner takes the account's work on every canvas: not one scope's */
+  if (kind === 'local-agent' && id && LOCAL_RUNNER.has(id)) return notFound(res, 'not found')
 
   if (hiddenCanvas(kind, id)) return notFound(res, MISSING[kind!] ?? 'not found')
 

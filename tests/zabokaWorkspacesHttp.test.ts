@@ -208,6 +208,66 @@ describe('a scoped request sees one workspace', () => {
     expect(alpha.frames.find((f) => f.id === frameInA)?.name).toBe('Hero')
   })
 
+  it('answers ids in a body or query from another workspace exactly as missing ones', async () => {
+    const b = as(local, B)
+    const pageB = `${inB.id}:page1`
+    /* the answer for an id, with the id itself (echoed by some refusals) taken out */
+    const answerFor = async (id: string, make: (id: string) => Promise<Response>) => {
+      const res = await make(id)
+      return { status: res.status, body: (await res.text()).replaceAll(id, '<id>') }
+    }
+    const sameAsMissing = async (hiddenId: string, missingId: string, make: (id: string) => Promise<Response>) => {
+      const hidden = await answerFor(hiddenId, make)
+      expect(hidden.status).toBeGreaterThanOrEqual(400)
+      expect(hidden).toEqual(await answerFor(missingId, make))
+    }
+    const comment = await json<{ id: string }>(
+      await b.post(`/api/canvases/${inB.id}/comments`, { pageId: pageB, x: 1, y: 1, text: 'here' }),
+    )
+
+    await sameAsMissing(frameInA, 'no-such-frame', (id) =>
+      b.post(`/api/canvases/${inB.id}/references`, { frameId: id }),
+    )
+    await sameAsMissing(frameInA, 'no-such-frame', (id) =>
+      b.put(`/api/canvases/${inB.id}/pages/${encodeURIComponent(pageB)}/flow-start`, { frameId: id }),
+    )
+    await sameAsMissing(frameInA, 'no-such-frame', (id) =>
+      b.put(`/api/canvases/${inB.id}/stack`, { frames: [{ id, z: 1 }] }),
+    )
+    await sameAsMissing(frameInA, 'no-such-frame', (id) =>
+      b.post(`/api/canvases/${inB.id}/components`, { name: 'Taken', frameId: id, element: 'h1' }),
+    )
+    await sameAsMissing(inA.id, 'no-such-canvas', (id) =>
+      b.post(`/api/canvases/${inB.id}/components/import`, { sourceCanvasId: id, component: 'x' }),
+    )
+    await sameAsMissing(frameInA, 'no-such-frame', (id) =>
+      b.patch(`/api/comments/${comment.id}/anchor`, { frameId: id, x: 1, y: 1 }),
+    )
+    await sameAsMissing(frameInA, 'no-such-frame', (id) => b.get(`/api/canvases/${inB.id}/export.pdf?frames=${id}`))
+    await sameAsMissing(inA.id, 'no-such-canvas', (id) =>
+      b.put('/api/live-activities/activity-1', { canvasId: id, token: 'a'.repeat(32), environment: 'sandbox' }),
+    )
+
+    /* the desktop runner's runs belong to the whole account, so a scope has none */
+    for (const [path, body] of [
+      ['/api/local-agent/poll', { deviceId: 'mac' }],
+      ['/api/local-agent/finish/run-1', { deviceId: 'mac', success: true, text: '' }],
+      ['/api/local-agent/stop', {}],
+    ] as const) {
+      const refused = await b.post(path, body)
+      expect({ status: refused.status, body: await refused.json() }).toEqual({
+        status: 404,
+        body: { error: 'not found' },
+      })
+    }
+
+    /* A's frame is untouched */
+    const alpha = await json<{ frames: { id: string; name: string }[] }>(
+      await as(local, A).get(`/api/canvases/${inA.id}`),
+    )
+    expect(alpha.frames.find((f) => f.id === frameInA)?.name).toBe('Hero')
+  })
+
   it('keeps personal canvases and other workspaces out of every scope', async () => {
     expect((await as(local, A).get(`/api/canvases/${personal.id}`)).status).toBe(404)
     expect((await as(local, A).get(`/api/workspaces/${inB.workspaceId}`)).status).toBe(404)
