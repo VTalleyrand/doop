@@ -12,7 +12,7 @@ import { dropWorkspaceFonts } from './fonts.ts'
 import { dropWorkspaceAgents } from './customAgents.ts'
 import { notifyUsers } from './userEvents.ts'
 import { avatarUrl } from '../shared/avatar.ts'
-import { outsideZabokaScope } from '../zaboka/workspaceScope.ts'
+import { isArchivedZabokaWorkspace, outsideZabokaScope } from '../zaboka/workspaceScope.ts'
 import { billedSeats, isBillingInterval, isWorkspaceActive, parseSeats } from '../shared/billing.ts'
 import type { BillingInterval, WorkspaceStatus } from '../shared/billing.ts'
 import { isLibraryPublishPolicy, isWorkspaceRole } from '../shared/types.ts'
@@ -205,6 +205,7 @@ export function listAll(): { id: string; name: string; memberCount: number }[] {
 
 export function listFor(userId: string): WorkspaceSummary[] {
   return workspaceIdsFor(userId)
+    .filter((id) => !isArchivedZabokaWorkspace(id)) // Zaboka seam (zaboka/WORKSPACES.md)
     .map((id) => records.get(id))
     .filter((ws): ws is WorkspaceRecord => !!ws)
     .sort((a, b) => a.createdAt - b.createdAt)
@@ -621,7 +622,8 @@ export function planRequired(res: express.Response, ws: WorkspaceRecord) {
 
 function requireWorkspace(req: express.Request, res: express.Response, id: string, atLeast: WorkspaceRole = 'member') {
   const ws = records.get(id)
-  if (!ws || !isWorkspaceMember(id, req.user!.id)) {
+  /* Zaboka seam: an archived Zaboka workspace is answered as missing (zaboka/WORKSPACES.md) */
+  if (!ws || !isWorkspaceMember(id, req.user!.id) || isArchivedZabokaWorkspace(id)) {
     /* 404 for non-members: a workspace's existence is its members' business */
     res.status(404).json({ error: 'workspace not found' })
     return null

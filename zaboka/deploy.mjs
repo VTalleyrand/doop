@@ -27,6 +27,10 @@ const DOOR_PORT = 4410,
 const AGENTS = join(HOME, 'Library/LaunchAgents'),
   uid = process.getuid()
 const rollback = process.argv.includes('--rollback')
+// The door refuses every request that names no Zaboka workspace once this is 'true'
+// (zaboka/WORKSPACES.md). Kept 'false' until Zaboka always sends its workspace: its Design window
+// and its /mcp registration name none yet, so turning it on now would lock Zaboka out.
+const REQUIRE_WORKSPACE = 'false'
 
 const say = (words) => console.log(`doop deploy: ${words}`)
 const fail = (words) => {
@@ -100,6 +104,7 @@ const SERVICES = [
     plist('local.zaboka.doop-door', [node, join(LIVE, 'zaboka/door.mjs')], LIVE, {
       DOOP_DOOR_SECRETS: SECRETS,
       DOOR_PORT: String(DOOR_PORT),
+      ZABOKA_REQUIRE_WORKSPACE: REQUIRE_WORKSPACE,
     }),
   ],
 ]
@@ -120,14 +125,16 @@ function restart() {
 async function healthy() {
   const door = `http://127.0.0.1:${DOOR_PORT}`,
     until = Date.now() + 120_000
+  // with the door requiring a workspace, the checks name one; none of them creates it
+  const scope = REQUIRE_WORKSPACE === 'true' ? { 'x-zaboka-workspace': 'doop-deploy-health' } : {}
   let last = ''
   while (Date.now() < until) {
     try {
-      const page = await fetch(`${door}/`)
-      const session = await (await fetch(`${door}/api/auth/get-session`)).json().catch(() => null)
+      const page = await fetch(`${door}/`, { headers: scope })
+      const session = await (await fetch(`${door}/api/auth/get-session`, { headers: scope })).json().catch(() => null)
       const mcp = await fetch(`${door}/mcp`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+        headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...scope },
         body: JSON.stringify({
           jsonrpc: '2.0',
           id: 1,

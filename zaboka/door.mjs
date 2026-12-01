@@ -156,6 +156,26 @@ const refuse = (res, status, words) => {
 const UNSCOPED_DOOP =
   'Doop answered without holding this request to its Zaboka workspace. Start Doop with ZABOKA_WORKSPACES=true.'
 
+/* ZABOKA_REQUIRE_WORKSPACE=true: every request must name a Zaboka workspace (zaboka/WORKSPACES.md).
+   Off by default, so Zaboka can keep calling plain /mcp and opening Design unscoped until it always
+   sends its workspace. What stays open names no canvas a scope could hide: health checks, OAuth
+   metadata, the built app's files and the public /i/ and /a/ routes, as they are public anyway. */
+const REQUIRE_SCOPE = process.env.ZABOKA_REQUIRE_WORKSPACE === 'true'
+const NEEDS_NO_SCOPE = /^\/(?:healthz(?:\/|$)|\.well-known\/|assets\/|i\/|a\/|bg\/|icons\/|photos\/)/
+const SCOPE_REQUIRED =
+  'Name a Zaboka workspace: X-Zaboka-Workspace: <id>, /mcp/w/<id> for agents, or ?zaboka-workspace=<id> on the page address.'
+/** Does this unscoped address get refused? A top-level file of the built app (favicon.ico) passes. */
+function refusedUnscoped(url) {
+  if (!REQUIRE_SCOPE) return false
+  const path = (url ?? '/').split(/[?#]/)[0]
+  if (NEEDS_NO_SCOPE.test(path)) return false
+  return !/^\/[^/]+\.[A-Za-z0-9]+$/.test(path)
+}
+function refuseUnscoped(res) {
+  res.writeHead(403, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+  res.end(JSON.stringify({ error: 'zaboka_workspace_required', message: SCOPE_REQUIRED }))
+}
+
 /* Zaboka's Design window opens a canvas with ?zaboka-workspace=<id> (and optionally
    ?zaboka-workspace-name=) so everything that page loads, its WebSocket included, stays in that
    workspace. A page cannot add a header to its own requests, so the door keeps the workspace in a
@@ -212,6 +232,10 @@ const server = createServer(async (req, res) => {
     req.resume()
     return refuse(res, 400, pass.error)
   }
+  if (!pass.scope && refusedUnscoped(pass.url)) {
+    req.resume()
+    return refuseUnscoped(res)
+  }
   try {
     // Sign out would end the session everyone shares: answer it here and leave the session alone.
     if (req.method === 'POST' && req.url?.startsWith('/api/auth/sign-out')) {
@@ -256,6 +280,13 @@ server.on('upgrade', async (req, socket, head) => {
   const pass = scoped(req.url, req.headers)
   if (pass.error) {
     socket.end(`HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\n\r\n`)
+    return
+  }
+  if (!pass.scope && REQUIRE_SCOPE) {
+    const body = JSON.stringify({ error: 'zaboka_workspace_required', message: SCOPE_REQUIRED })
+    socket.end(
+      `HTTP/1.1 403 Forbidden\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: ${Buffer.byteLength(body)}\r\n\r\n${body}`,
+    )
     return
   }
   try {
@@ -312,6 +343,8 @@ server.on('upgrade', async (req, socket, head) => {
 })
 
 server.listen(PORT, '127.0.0.1', () =>
-  log(`door open on http://127.0.0.1:${PORT} -> Doop on ${UPSTREAM.host}:${UPSTREAM.port}`),
+  log(
+    `door open on http://127.0.0.1:${PORT} -> Doop on ${UPSTREAM.host}:${UPSTREAM.port}${REQUIRE_SCOPE ? ', every request must name a Zaboka workspace' : ''}`,
+  ),
 )
 signedIn().catch((error) => log('Doop is not up yet:', error.message))

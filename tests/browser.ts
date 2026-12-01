@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { cpSync, mkdtempSync, rmSync } from 'node:fs'
+import { cpSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
@@ -134,12 +134,27 @@ export async function startBrowserRig(): Promise<BrowserRig | null> {
     server = await serveBuilt(undefined, builtDir)
     const fixtureOrigin = `${server.origin}/`
     await warmBrowser(browser, fixtureOrigin)
+    warnUnpinnedBrowser(await browser.version())
     return { wsEndpoint: browser.wsEndpoint(), fixtureOrigin, builtDir, close }
   } catch (error) {
     /* a half-started rig must not leave a Chromium or a server holding the run open */
     await close()
     throw error
   }
+}
+
+/** CI drives the Chrome named in .chrome-version. Another major version can fail tests for the
+ *  browser's own reasons (Chrome 158 reads `align-items: flex-end` back as `flow-end`), so a run
+ *  on one says so up front, with the command that installs the pinned one. */
+function warnUnpinnedBrowser(version: string): void {
+  const pinned = readFileSync(path.join(import.meta.dirname, '..', '.chrome-version'), 'utf8').trim()
+  const running = /\/(\d+\.[\d.]+)/.exec(version)?.[1]
+  if (!running || running.split('.')[0] === pinned.split('.')[0]) return
+  console.warn(
+    `[browser tests] running on Chrome ${running}, but CI pins ${pinned} (.chrome-version). Failures may be the ` +
+      `browser's. Install it with \`./node_modules/.bin/browsers install chrome@${pinned} --path ~/.cache/doop-chrome\` ` +
+      `and point CHROME_PATH at it.`,
+  )
 }
 
 /** A fresh Chrome's first page starts a renderer and fills its font and code

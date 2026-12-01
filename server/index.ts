@@ -165,7 +165,14 @@ import {
   visibleInZabokaScope,
   zabokaSocketScope,
 } from '../zaboka/workspaceScope.ts'
-import { zabokaScope, zabokaScopeGate, zabokaScopeResume, zabokaWorkspaceFor } from '../zaboka/workspaceScopeRoutes.ts'
+import {
+  hydrateZabokaArchive,
+  whenZabokaArchiveChanges,
+  zabokaScope,
+  zabokaScopeGate,
+  zabokaScopeResume,
+  zabokaWorkspaceFor,
+} from '../zaboka/workspaceScopeRoutes.ts'
 
 const PORT = env.PORT
 const HOST = env.HOST
@@ -197,6 +204,7 @@ if (data.canvases.length === 0 && (await persist.importLegacyJson())) {
 }
 store.init(data.canvases)
 await workspaces.hydrateWorkspaces() // before the first request: canvasRole reads membership
+await hydrateZabokaArchive() // Zaboka seam: archived Zaboka workspaces stay hidden (zaboka/WORKSPACES.md)
 await hydrateInstanceSettings() // the sign-in policy, read on every signup
 await webhooks.hydrateWebhooks()
 await hydrateFonts() // before the first request: frame writes add the faces they use
@@ -341,6 +349,7 @@ function refreshRoomRoles(canvasId: string) {
     }
   }
 }
+whenZabokaArchiveChanges(refreshRoomRoles) // Zaboka seam: an archived canvas's room is closed
 
 function send(ws: WebSocket, msg: ServerMessage) {
   if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg))

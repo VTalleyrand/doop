@@ -1,13 +1,12 @@
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { spawn, spawnSync } from 'node:child_process'
 import { createServer, type Server as HttpServer } from 'node:http'
-import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import WebSocket from 'ws'
 import { Client as McpClient } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { Client, freePort, startServer, type Server } from './harness.ts'
+import { startDoor, type Door } from './zabokaDoor.ts'
 
 /* Zaboka workspace scoping (zaboka/WORKSPACES.md): one Doop account, the one the door signs in as,
    works for several Zaboka workspaces. A request naming workspace B must not see, change, copy or
@@ -208,6 +207,66 @@ describe('a scoped request sees one workspace', () => {
     expect(alpha.frames.find((f) => f.id === frameInA)?.name).toBe('Hero')
   })
 
+  it('answers ids in a body or query from another workspace exactly as missing ones', async () => {
+    const b = as(local, B)
+    const pageB = `${inB.id}:page1`
+    /* the answer for an id, with the id itself (echoed by some refusals) taken out */
+    const answerFor = async (id: string, make: (id: string) => Promise<Response>) => {
+      const res = await make(id)
+      return { status: res.status, body: (await res.text()).replaceAll(id, '<id>') }
+    }
+    const sameAsMissing = async (hiddenId: string, missingId: string, make: (id: string) => Promise<Response>) => {
+      const hidden = await answerFor(hiddenId, make)
+      expect(hidden.status).toBeGreaterThanOrEqual(400)
+      expect(hidden).toEqual(await answerFor(missingId, make))
+    }
+    const comment = await json<{ id: string }>(
+      await b.post(`/api/canvases/${inB.id}/comments`, { pageId: pageB, x: 1, y: 1, text: 'here' }),
+    )
+
+    await sameAsMissing(frameInA, 'no-such-frame', (id) =>
+      b.post(`/api/canvases/${inB.id}/references`, { frameId: id }),
+    )
+    await sameAsMissing(frameInA, 'no-such-frame', (id) =>
+      b.put(`/api/canvases/${inB.id}/pages/${encodeURIComponent(pageB)}/flow-start`, { frameId: id }),
+    )
+    await sameAsMissing(frameInA, 'no-such-frame', (id) =>
+      b.put(`/api/canvases/${inB.id}/stack`, { frames: [{ id, z: 1 }] }),
+    )
+    await sameAsMissing(frameInA, 'no-such-frame', (id) =>
+      b.post(`/api/canvases/${inB.id}/components`, { name: 'Taken', frameId: id, element: 'h1' }),
+    )
+    await sameAsMissing(inA.id, 'no-such-canvas', (id) =>
+      b.post(`/api/canvases/${inB.id}/components/import`, { sourceCanvasId: id, component: 'x' }),
+    )
+    await sameAsMissing(frameInA, 'no-such-frame', (id) =>
+      b.patch(`/api/comments/${comment.id}/anchor`, { frameId: id, x: 1, y: 1 }),
+    )
+    await sameAsMissing(frameInA, 'no-such-frame', (id) => b.get(`/api/canvases/${inB.id}/export.pdf?frames=${id}`))
+    await sameAsMissing(inA.id, 'no-such-canvas', (id) =>
+      b.put('/api/live-activities/activity-1', { canvasId: id, token: 'a'.repeat(32), environment: 'sandbox' }),
+    )
+
+    /* the desktop runner's runs belong to the whole account, so a scope has none */
+    for (const [path, body] of [
+      ['/api/local-agent/poll', { deviceId: 'mac' }],
+      ['/api/local-agent/finish/run-1', { deviceId: 'mac', success: true, text: '' }],
+      ['/api/local-agent/stop', {}],
+    ] as const) {
+      const refused = await b.post(path, body)
+      expect({ status: refused.status, body: await refused.json() }).toEqual({
+        status: 404,
+        body: { error: 'not found' },
+      })
+    }
+
+    /* A's frame is untouched */
+    const alpha = await json<{ frames: { id: string; name: string }[] }>(
+      await as(local, A).get(`/api/canvases/${inA.id}`),
+    )
+    expect(alpha.frames.find((f) => f.id === frameInA)?.name).toBe('Hero')
+  })
+
   it('keeps personal canvases and other workspaces out of every scope', async () => {
     expect((await as(local, A).get(`/api/canvases/${personal.id}`)).status).toBe(404)
     expect((await as(local, A).get(`/api/workspaces/${inB.workspaceId}`)).status).toBe(404)
@@ -318,37 +377,143 @@ describe('moving unfiled canvases into a scope', () => {
   })
 })
 
+describe('archiving a workspace', () => {
+  type Archived = {
+    workspaceId: string
+    workspaceName: string
+    dryRun: boolean
+    archived: boolean
+    changed: boolean
+    canvases: { id: string; name: string }[]
+  }
+  const archive = (client: Client, id: string, action: 'archive' | 'unarchive', body: unknown = {}) =>
+    as(client, id).post(`/api/zaboka/${action}-workspace`, body)
+
+  it('hides the workspace and its canvases from everyone, keeps them, and brings them back', async () => {
+    const owner = await new Client(server).signUp('archiver@zaboka.test', 'Archiver')
+    const kept = await json<Canvas>(await as(owner, 'ws_archive').post('/api/canvases', { name: 'Kept' }))
+    const workspaceId = kept.workspaceId!
+    const frame = await as(owner, 'ws_archive').post(`/api/canvases/${kept.id}/frames`, {
+      name: 'Hero',
+      html: '<h1>kept</h1>',
+      x: 0,
+      y: 0,
+      width: 200,
+      height: 100,
+    })
+    const frameId = (await json<{ id: string }>(frame)).id
+
+    const dry = await json<Archived>(await archive(owner, 'ws_archive', 'archive', { dryRun: true }))
+    expect(dry).toMatchObject({ workspaceId, dryRun: true, archived: false, changed: true })
+    expect(dry.canvases.map((c) => c.id)).toEqual([kept.id])
+    expect((await as(owner, 'ws_archive').get(`/api/canvases/${kept.id}`)).status).toBe(200)
+
+    const done = await json<Archived>(await archive(owner, 'ws_archive', 'archive'))
+    expect(done).toMatchObject({ workspaceId, dryRun: false, archived: true, changed: true })
+    /* a second run changes nothing */
+    expect(await json<Archived>(await archive(owner, 'ws_archive', 'archive'))).toMatchObject({
+      archived: true,
+      changed: false,
+    })
+
+    /* scoped: refused as archived, not made again */
+    const refused = await as(owner, 'ws_archive').get('/api/canvases')
+    expect(refused.status).toBe(410)
+    expect(refused.headers.get('x-zaboka-workspace-scope')).toBe(workspaceId)
+    expect(await refused.json()).toMatchObject({ error: 'zaboka_workspace_archived' })
+    expect((await as(owner, 'ws_archive').post('/api/canvases', { name: 'Again' })).status).toBe(410)
+    const agent = await fetch(new URL('/mcp', server.base), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', Authorization: 'Bearer x', ...scope('ws_archive') },
+      body: '{}',
+    })
+    expect(agent.status).toBe(410)
+
+    /* unscoped or from another scope: gone, exactly as missing ones */
+    const unscoped = as(owner, null)
+    const missingCanvas = await unscoped.get('/api/canvases/no-such-canvas')
+    const hiddenCanvas = await unscoped.get(`/api/canvases/${kept.id}`)
+    expect(hiddenCanvas.status).toBe(404)
+    expect(await hiddenCanvas.json()).toEqual(await missingCanvas.json())
+    const missingFrame = await unscoped.patch('/api/frames/no-such-frame', { name: 'x' })
+    const hiddenFrame = await unscoped.patch(`/api/frames/${frameId}`, { name: 'x' })
+    expect(hiddenFrame.status).toBe(missingFrame.status)
+    expect(await hiddenFrame.json()).toEqual(await missingFrame.json())
+    expect((await json<Canvas[]>(await unscoped.get('/api/canvases'))).map((c) => c.id)).not.toContain(kept.id)
+    const listed = await json<{ workspaces: { id: string }[] }>(await unscoped.get('/api/workspaces'))
+    expect(listed.workspaces.map((ws) => ws.id)).not.toContain(workspaceId)
+    const missingWs = await unscoped.get('/api/workspaces/no-such-workspace')
+    const hiddenWs = await unscoped.get(`/api/workspaces/${workspaceId}`)
+    expect(hiddenWs.status).toBe(404)
+    expect(await hiddenWs.json()).toEqual(await missingWs.json())
+    expect((await as(owner, 'ws_elsewhere').get(`/api/canvases/${kept.id}`)).status).toBe(404)
+    expect(await join(owner, null, kept.id)).toEqual({ kind: 'closed', code: 4404 })
+    expect(await join(owner, 'ws_archive', kept.id)).toEqual({ kind: 'closed', code: 4404 })
+
+    const back = await json<Archived>(await archive(owner, 'ws_archive', 'unarchive'))
+    expect(back).toMatchObject({ workspaceId, archived: false, changed: true })
+    const shown = await json<Canvas & { frames: { id: string }[] }>(
+      await as(owner, 'ws_archive').get(`/api/canvases/${kept.id}`),
+    )
+    expect(shown.frames.map((f) => f.id)).toEqual([frameId])
+    expect((await unscoped.get(`/api/canvases/${kept.id}`)).status).toBe(200)
+    expect(await join(owner, 'ws_archive', kept.id)).toEqual({ kind: 'init' })
+  })
+
+  it('closes a room open on a canvas when its workspace is archived', async () => {
+    const owner = await new Client(server).signUp('roomclose@zaboka.test', 'Room')
+    const canvas = await json<Canvas>(await as(owner, 'ws_room').post('/api/canvases', { name: 'Open' }))
+    const closed = new Promise<number>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws`, { headers: { Cookie: owner.header() } })
+      const timer = setTimeout(() => reject(new Error('the room stayed open')), 8000)
+      ws.on('open', () =>
+        ws.send(JSON.stringify({ type: 'join', canvasId: canvas.id, clientId: 'room', name: 'r', kind: 'user' })),
+      )
+      ws.on('message', (data) => {
+        if (JSON.parse(String(data)).type === 'init') void archive(owner, 'ws_room', 'archive')
+      })
+      ws.on('close', (code) => {
+        clearTimeout(timer)
+        resolve(code)
+      })
+    })
+    expect(await closed).toBe(4403)
+    await archive(owner, 'ws_room', 'unarchive')
+  })
+
+  it('does not make a workspace it never saw, nor archive another account’s', async () => {
+    for (const action of ['archive', 'unarchive', 'archive'] as const) {
+      const never = await archive(local, 'ws_never_seen', action, action === 'unarchive' ? { dryRun: true } : {})
+      expect(never.status).toBe(404)
+      expect(await never.json()).toEqual({ error: 'workspace not found' })
+    }
+    const listed = await json<{ workspaces: { name: string }[] }>(await as(local, null).get('/api/workspaces'))
+    expect(listed.workspaces.map((ws) => ws.name)).not.toContain('Zaboka ws_never_seen')
+
+    const theirs = await archive(stranger, A, 'archive')
+    expect(theirs.status).toBe(404)
+    expect(await theirs.json()).toEqual({ error: 'workspace not found' })
+    expect((await as(local, A).get('/api/canvases')).status).toBe(200)
+  })
+})
+
 describe('through the door', () => {
+  let door: Door
   let secrets: string
-  let door: ChildProcess
-  const doorBase = () => `http://127.0.0.1:${doorPort}`
+  const doorBase = () => door.base
 
   beforeAll(async () => {
-    secrets = mkdtempSync(path.join(tmpdir(), 'doop-door-'))
-    writeFileSync(
-      path.join(secrets, 'account.json'),
-      JSON.stringify({ email: 'local@zaboka.test', password: 'password12345' }),
-    )
-    writeFileSync(path.join(secrets, 'agent-key'), agentKey)
-    door = spawn(process.execPath, [path.join(ROOT, 'zaboka/door.mjs')], {
-      env: { ...process.env, DOOP_DOOR_SECRETS: secrets, DOOR_PORT: String(doorPort), DOOP_PORT: String(server.port) },
-      stdio: 'ignore',
+    door = await startDoor({
+      doopPort: server.port,
+      port: doorPort,
+      email: 'local@zaboka.test',
+      password: 'password12345',
+      agentKey,
     })
-    const until = Date.now() + 20_000
-    for (;;) {
-      const session = await fetch(`${doorBase()}/api/auth/get-session`)
-        .then((r) => r.json() as Promise<{ session?: unknown } | null>)
-        .catch(() => null)
-      if (session?.session) break
-      if (Date.now() > until) throw new Error('the door did not open')
-      await new Promise((done) => setTimeout(done, 100))
-    }
+    secrets = door.secrets
   }, 30_000)
 
-  afterAll(() => {
-    door?.kill()
-    if (secrets) rmSync(secrets, { recursive: true, force: true })
-  })
+  afterAll(() => door?.stop())
 
   it('scopes MCP by its /mcp/w/<id> path, whatever header the caller adds', async () => {
     const alpha = await json<Canvas>(
@@ -407,6 +572,15 @@ describe('through the door', () => {
     expect(await join(socket, null, alpha.id, doorPort)).toEqual({ kind: 'init' })
   })
 
+  it('answers unscoped requests as before while ZABOKA_REQUIRE_WORKSPACE is off', async () => {
+    expect((await fetch(`${doorBase()}/api/canvases`)).status).toBe(200)
+    /* the harness serves no built page: the door passes on whatever Doop answers for it */
+    const direct = (await fetch(`http://127.0.0.1:${server.port}/`)).status
+    expect((await fetch(`${doorBase()}/`)).status).toBe(direct)
+    const agent = await mcpFor(new URL('/mcp', doorBase()), {})
+    await agent.close()
+  })
+
   it('moves the local account’s unfiled canvases with zaboka/assign-workspace.mjs', () => {
     const run = (...args: string[]) => {
       const done = spawnSync(
@@ -428,6 +602,41 @@ describe('through the door', () => {
     expect(run('--dry-run')).toMatch(/^would move \d+ canvas\(es\) into "Personal"/)
     expect(run()).toMatch(/^moved \d+ canvas\(es\) into "Personal"/)
     expect(run()).toMatch(/^nothing to move/)
+  })
+
+  it('archives and unarchives through the door with zaboka/archive-workspace.mjs', async () => {
+    const made = await fetch(`${doorBase()}/api/canvases`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...scope('door_archive') },
+      body: JSON.stringify({ name: 'Door archive' }),
+    })
+    const canvas = await json<Canvas>(made)
+    const run = (...args: string[]) =>
+      spawnSync(
+        process.execPath,
+        [path.join(ROOT, 'zaboka/archive-workspace.mjs'), 'door_archive', '--door', doorBase(), ...args],
+        { encoding: 'utf8' },
+      )
+    const ok = (...args: string[]) => {
+      const done = run(...args)
+      expect(done.status, done.stderr).toBe(0)
+      return done.stdout
+    }
+    expect(ok('--dry-run')).toMatch(/^would be archived: .* with 1 canvas\(es\)/)
+    expect(ok()).toMatch(/^archived: /)
+    expect(ok()).toMatch(/^already archived: /)
+    expect((await fetch(`${doorBase()}/api/canvases`, { headers: scope('door_archive') })).status).toBe(410)
+    expect((await fetch(`${doorBase()}/api/canvases/${canvas.id}`)).status).toBe(404)
+    expect(ok('--unarchive')).toMatch(/^unarchived: /)
+    expect((await fetch(`${doorBase()}/api/canvases/${canvas.id}`)).status).toBe(200)
+
+    const never = spawnSync(
+      process.execPath,
+      [path.join(ROOT, 'zaboka/archive-workspace.mjs'), 'door_never', '--door', doorBase()],
+      { encoding: 'utf8' },
+    )
+    expect(never.status).toBe(1)
+    expect(never.stderr).toMatch(/Doop refused \(404\)/)
   })
 
   it('refuses a scoped answer from a Doop that did not hold it to the scope', async () => {
@@ -463,6 +672,93 @@ describe('through the door', () => {
     } finally {
       second.kill()
       unscoped.close()
+    }
+  })
+})
+
+describe('with ZABOKA_REQUIRE_WORKSPACE=true on the door', () => {
+  let door: Door
+  let port: number
+  const base = () => door.base
+  const refusal = { error: 'zaboka_workspace_required' }
+
+  /** The status a WebSocket upgrade through the door gets, or 101 when it opens. */
+  const upgrade = (headers: Record<string, string>) =>
+    new Promise<number>((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers })
+      ws.on('open', () => {
+        ws.close()
+        resolve(101)
+      })
+      ws.on('unexpected-response', (_req, res) => {
+        resolve(res.statusCode ?? 0)
+        res.resume()
+        ws.terminate()
+      })
+      ws.on('error', () => {})
+    })
+
+  beforeAll(async () => {
+    door = await startDoor({
+      doopPort: server.port,
+      email: 'local@zaboka.test',
+      password: 'password12345',
+      agentKey,
+      requireWorkspace: true,
+    })
+    port = door.port
+  }, 30_000)
+
+  afterAll(() => door?.stop())
+
+  it('refuses plain /mcp, unscoped /api, the page and the socket with 403', async () => {
+    const mcp = await fetch(`${base()}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+    })
+    expect(mcp.status).toBe(403)
+    expect(await mcp.json()).toMatchObject(refusal)
+    for (const address of ['/api/canvases', '/api/auth/get-session', '/', '/c/anything']) {
+      const res = await fetch(`${base()}${address}`, { redirect: 'manual' })
+      expect(res.status, address).toBe(403)
+      expect(await res.json(), address).toMatchObject(refusal)
+    }
+    expect(await upgrade({})).toBe(403)
+  })
+
+  it('lets scoped requests through: the /mcp/w/<id> path, the header and the page cookie', async () => {
+    const made = await json<Canvas>(
+      await fetch(`${base()}/api/canvases`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...scope('strict_one') },
+        body: JSON.stringify({ name: 'Strict' }),
+      }),
+    )
+    expect(made.workspaceId).toMatch(/^zaboka-/)
+    const agent = await mcpFor(new URL('/mcp/w/strict_one', base()), {})
+    try {
+      expect(await listed(agent)).toEqual([made.id])
+    } finally {
+      await agent.close()
+    }
+    const handoff = await fetch(`${base()}/c/${made.id}?zaboka-workspace=strict_one`, { redirect: 'manual' })
+    expect(handoff.status).toBe(302)
+    const cookie = handoff.headers
+      .getSetCookie()
+      .map((line) => line.split(';')[0])
+      .join('; ')
+    const page = await fetch(`${base()}/c/${made.id}`, { headers: { Cookie: cookie } })
+    expect(page.status).toBe((await fetch(`http://127.0.0.1:${server.port}/c/${made.id}`)).status)
+    expect((await fetch(`${base()}/api/canvases/${made.id}`, { headers: { Cookie: cookie } })).status).toBe(200)
+    expect(await upgrade({ Cookie: cookie })).toBe(101)
+    expect(await upgrade(scope('strict_one'))).toBe(101)
+  })
+
+  it('keeps health checks, the built app’s files and the public /i/ and /a/ routes open', async () => {
+    expect((await fetch(`${base()}/healthz`)).status).toBe(200)
+    for (const address of ['/assets/missing.js', '/favicon.ico', '/i/missing.png', '/a/missing']) {
+      expect((await fetch(`${base()}${address}`)).status, address).not.toBe(403)
     }
   })
 })

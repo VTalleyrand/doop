@@ -76,7 +76,9 @@ const WORKSPACE_PANES: readonly WorkspacePane[] = ['members', 'fonts', 'agents',
 
 /** the panes a workspace role may open: billing and settings are for its owner and admins */
 export function workspacePanesFor(role: WorkspaceSummary['role'] | undefined): WorkspacePane[] {
-  return WORKSPACE_PANES.filter((p) => designWorkspacePaneAllowed(p))
+  return WORKSPACE_PANES.filter(
+    (p) => (role !== 'member' || (p !== 'billing' && p !== 'general')) && designWorkspacePaneAllowed(p),
+  )
 }
 
 /** an agent that worked this recently is treated as still at the desk */
