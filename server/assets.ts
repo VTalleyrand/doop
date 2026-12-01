@@ -139,7 +139,7 @@ export async function createAsset(
 export async function storeAsset(
   buf: Buffer,
   type: { mime: string; ext: string },
-  meta: { canvasId?: string; ownerId?: string; uploadedBy: string },
+  meta: { canvasId?: string; ownerId?: string; workspaceId?: string; uploadedBy: string },
 ): Promise<AssetMeta> {
   const { mime, ext } = type
   const id = nanoid(10)
@@ -151,6 +151,7 @@ export async function storeAsset(
     canvasId: meta.canvasId ?? null,
     /* Stable authenticated uploader ID; uploadedBy is only a display name. */
     ownerId: meta.ownerId ?? null,
+    workspaceId: meta.workspaceId ?? null,
     mime,
     ext,
     size: buf.length,
@@ -219,12 +220,18 @@ export async function imagesForFrames(frameIds: string[]): Promise<Map<string, F
 
 /** Who an asset belongs to, read from its row alone (no bytes): the canvas
  *  it was uploaded to, else the account that stored it without one (a
- *  library font, a profile photo). Undefined for an unknown id. */
+ *  library font, a profile photo) and, for a workspace library font, that
+ *  workspace. Undefined for an unknown id. */
 export async function assetHome(
   id: string,
-): Promise<{ canvasId: string | null; ownerId: string | null; ext: string } | undefined> {
+): Promise<{ canvasId: string | null; ownerId: string | null; workspaceId: string | null; ext: string } | undefined> {
   const [row] = await db
-    .select({ canvasId: t.assets.canvasId, ownerId: t.assets.ownerId, ext: t.assets.ext })
+    .select({
+      canvasId: t.assets.canvasId,
+      ownerId: t.assets.ownerId,
+      workspaceId: t.assets.workspaceId,
+      ext: t.assets.ext,
+    })
     .from(t.assets)
     .where(eq(t.assets.id, id))
   return row

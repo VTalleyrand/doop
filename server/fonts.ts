@@ -112,10 +112,17 @@ export async function addFont(
     if (!canUseScope(scope, user.id)) throw new FontInputError('this workspace no longer exists or you left it')
     /* again in the queue: two new families uploaded at once both passed the first look */
     checkFamilyRoom(scope, user.id, info.family)
-    const asset = await storeAsset(buf, info, { ownerId: user.id, uploadedBy: user.name })
+    const workspaceId = 'workspaceId' in scope ? scope.workspaceId : null
+    /* the asset keeps its workspace, so a frame loading it still has an
+       owner after the font leaves the library (server/assetOwner.ts) */
+    const asset = await storeAsset(buf, info, {
+      ownerId: user.id,
+      workspaceId: workspaceId ?? undefined,
+      uploadedBy: user.name,
+    })
     const row: FontRow = {
       id: nanoid(10),
-      workspaceId: 'workspaceId' in scope ? scope.workspaceId : null,
+      workspaceId,
       ownerId: user.id,
       family: info.family,
       weight: info.weight,
