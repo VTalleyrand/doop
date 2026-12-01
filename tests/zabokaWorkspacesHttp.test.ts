@@ -1,0 +1,461 @@
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer, type Server as HttpServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import WebSocket from 'ws'
+import { Client as McpClient } from '@modelcontextprotocol/sdk/client/index.js'
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+import { Client, freePort, startServer, type Server } from './harness.ts'
+
+/* Zaboka workspace scoping (zaboka/WORKSPACES.md): one Doop account, the one the door signs in as,
+   works for several Zaboka workspaces. A request naming workspace B must not see, change, copy or
+   join anything of workspace A, and must hear about A's canvases what it hears about a canvas that
+   does not exist. */
+
+const ROOT = path.resolve(import.meta.dirname, '..')
+const A = 'ws_alpha'
+const B = 'ws_bravo'
+const scope = (id: string, name?: string): Record<string, string> => ({
+  'x-zaboka-workspace': id,
+  ...(name ? { 'x-zaboka-workspace-name': encodeURIComponent(name) } : {}),
+})
+
+let server: Server
+let local: Client
+let stranger: Client
+let agentKey: string
+let doorPort: number
+
+type Canvas = { id: string; name: string; workspaceId?: string | null }
+
+async function json<T>(res: Response): Promise<T> {
+  return (await res.json()) as T
+}
+const as = (client: Client, id: string | null) => ({
+  get: (p: string) => client.req(p, { headers: id ? scope(id) : {} }),
+  post: (p: string, body?: unknown) =>
+    client.req(p, {
+      method: 'POST',
+      headers: id ? scope(id) : {},
+      body: body === undefined ? undefined : JSON.stringify(body),
+    }),
+  patch: (p: string, body: unknown) =>
+    client.req(p, { method: 'PATCH', headers: id ? scope(id) : {}, body: JSON.stringify(body) }),
+  put: (p: string, body: unknown) =>
+    client.req(p, { method: 'PUT', headers: id ? scope(id) : {}, body: JSON.stringify(body) }),
+  delete: (p: string) => client.req(p, { method: 'DELETE', headers: id ? scope(id) : {} }),
+})
+
+/** How the room answers a join over a socket that names `id` (or none). */
+function join(
+  client: Client,
+  id: string | null,
+  canvasId: string,
+  port = server.port,
+): Promise<{ kind: 'init' } | { kind: 'closed'; code: number }> {
+  return new Promise((resolve, reject) => {
+    const headers: Record<string, string> = { Cookie: client.header(), ...(id ? scope(id) : {}) }
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers })
+    const timer = setTimeout(() => {
+      ws.terminate()
+      reject(new Error('ws join timed out'))
+    }, 8000)
+    ws.on('open', () =>
+      ws.send(JSON.stringify({ type: 'join', canvasId, clientId: `t-${Math.random()}`, name: 't', kind: 'user' })),
+    )
+    ws.on('message', (data) => {
+      if (JSON.parse(String(data)).type === 'init') {
+        clearTimeout(timer)
+        ws.close()
+        resolve({ kind: 'init' })
+      }
+    })
+    ws.on('close', (code) => {
+      clearTimeout(timer)
+      resolve({ kind: 'closed', code })
+    })
+    ws.on('error', () => {})
+  })
+}
+
+async function mcpFor(url: URL, headers: Record<string, string>): Promise<McpClient> {
+  const client = new McpClient({ name: 'zaboka-scope-test', version: '1.0.0' })
+  await client.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers } }))
+  return client
+}
+type ToolResult = { isError?: boolean; content: { type: string; text?: string }[] }
+const call = async (client: McpClient, name: string, args: Record<string, unknown> = {}) =>
+  (await client.callTool({ name, arguments: args })) as ToolResult
+const textOf = (result: ToolResult) => result.content.map((part) => part.text ?? '').join('\n')
+const listed = async (client: McpClient) =>
+  (JSON.parse(textOf(await call(client, 'list_canvases'))) as { id: string }[]).map((c) => c.id)
+
+beforeAll(async () => {
+  doorPort = await freePort()
+  server = await startServer({ ZABOKA_WORKSPACES: 'true', TRUSTED_ORIGINS: `http://127.0.0.1:${doorPort}` })
+  local = await new Client(server).signUp('local@zaboka.test', 'Local')
+  stranger = await new Client(server).signUp('stranger@zaboka.test', 'Stranger')
+  agentKey = (await json<{ secret: string }>(await local.post('/api/agent-keys', { name: 'door' }))).secret
+}, 60_000)
+
+afterAll(() => server?.stop())
+
+describe('a scoped request sees one workspace', () => {
+  let inA: Canvas
+  let copyInA: Canvas
+  let personal: Canvas
+  let inB: Canvas
+  let frameInA: string
+
+  beforeAll(async () => {
+    personal = await json<Canvas>(await as(local, null).post('/api/canvases', { name: 'Personal' }))
+    inA = await json<Canvas>(
+      await local.req('/api/canvases', {
+        method: 'POST',
+        headers: scope(A, 'Alpha studio'),
+        body: JSON.stringify({ name: 'Alpha', workspaceId: 'somewhere-else' }),
+      }),
+    )
+    copyInA = await json<Canvas>(await as(local, A).post(`/api/canvases/${inA.id}/duplicate`))
+    inB = await json<Canvas>(await as(local, B).post('/api/canvases', { name: 'Bravo' }))
+    const frame = await as(local, A).post(`/api/canvases/${inA.id}/frames`, {
+      name: 'Hero',
+      html: '<h1>alpha</h1>',
+      x: 0,
+      y: 0,
+      width: 400,
+      height: 300,
+    })
+    expect(frame.status).toBe(200)
+    frameInA = (await json<{ id: string }>(frame)).id
+  })
+
+  it('creates and duplicates inside the scope, whatever the body names', async () => {
+    expect(inA.workspaceId).toMatch(/^zaboka-/)
+    expect(copyInA.workspaceId).toBe(inA.workspaceId)
+    expect(inB.workspaceId).toMatch(/^zaboka-/)
+    expect(inB.workspaceId).not.toBe(inA.workspaceId)
+    expect(personal.workspaceId ?? null).toBeNull()
+
+    const answer = await as(local, A).get('/api/workspaces')
+    expect(answer.headers.get('x-zaboka-workspace-scope')).toBe(inA.workspaceId)
+    expect(await json<{ id: string; name: string }[]>(answer)).toEqual([
+      expect.objectContaining({ id: inA.workspaceId, name: 'Alpha studio' }),
+    ])
+  })
+
+  it('lists only the scope’s canvases', async () => {
+    const ids = (c: Canvas[]) => c.map((one) => one.id).sort()
+    expect(ids(await json<Canvas[]>(await as(local, A).get('/api/canvases')))).toEqual(ids([inA, copyInA]))
+    expect(ids(await json<Canvas[]>(await as(local, B).get('/api/canvases')))).toEqual([inB.id])
+  })
+
+  it('answers another workspace’s canvas exactly as a missing one', async () => {
+    const b = as(local, B)
+    const sameAsMissing = async (make: (id: string) => Promise<Response>) => {
+      const hidden = await make(inA.id)
+      const missing = await make('no-such-canvas')
+      expect(hidden.status).toBe(404)
+      expect({ status: hidden.status, body: await hidden.json() }).toEqual({
+        status: missing.status,
+        body: await missing.json(),
+      })
+    }
+    await sameAsMissing((id) => b.get(`/api/canvases/${id}`))
+    await sameAsMissing((id) => b.patch(`/api/canvases/${id}`, { name: 'taken' }))
+    await sameAsMissing((id) => b.post(`/api/canvases/${id}/duplicate`))
+    await sameAsMissing((id) => b.post(`/api/canvases/${id}/frames`, { name: 'x', html: '<p>x</p>' }))
+    await sameAsMissing((id) => b.post(`/api/canvases/${id}/comments`, { pageId: 'p', x: 1, y: 1, text: 'hi' }))
+    await sameAsMissing((id) => b.get(`/api/canvases/${id}/export.pdf`))
+    await sameAsMissing((id) => b.delete(`/api/canvases/${id}`))
+    const frameMissing = await b.patch('/api/frames/no-such-frame', { name: 'x' })
+    const frameHidden = await b.patch(`/api/frames/${frameInA}`, { name: 'taken' })
+    expect(frameHidden.status).toBe(404)
+    expect(await frameHidden.json()).toEqual(await frameMissing.json())
+    expect((await b.get(`/api/frames/${frameInA}/versions`)).status).toBe(404)
+
+    /* nothing changed in A */
+    const alpha = await json<Canvas & { frames: { id: string; name: string }[] }>(
+      await as(local, A).get(`/api/canvases/${inA.id}`),
+    )
+    expect(alpha.name).toBe('Alpha')
+    expect(alpha.frames.find((f) => f.id === frameInA)?.name).toBe('Hero')
+  })
+
+  it('keeps personal canvases and other workspaces out of every scope', async () => {
+    expect((await as(local, A).get(`/api/canvases/${personal.id}`)).status).toBe(404)
+    expect((await as(local, A).get(`/api/workspaces/${inB.workspaceId}`)).status).toBe(404)
+    const move = await as(local, B).put(`/api/canvases/${inB.id}/workspace`, { workspaceId: inA.workspaceId })
+    expect(move.status).toBe(400)
+  })
+
+  it('refuses to join another workspace’s room, as it refuses a missing canvas', async () => {
+    expect(await join(local, A, inA.id)).toEqual({ kind: 'init' })
+    expect(await join(local, B, inA.id)).toEqual({ kind: 'closed', code: 4404 })
+    expect(await join(local, B, 'no-such-canvas')).toEqual({ kind: 'closed', code: 4404 })
+    expect(await join(local, B, inB.id)).toEqual({ kind: 'init' })
+  })
+
+  it('holds MCP calls with the agent key to the scope', async () => {
+    const mcp = (id: string) =>
+      mcpFor(new URL('/mcp', server.base), { Authorization: `Bearer ${agentKey}`, ...scope(id) })
+    const agentB = await mcp(B)
+    const agentA = await mcp(A)
+    try {
+      expect((await listed(agentB)).sort()).toEqual([inB.id])
+      expect((await listed(agentA)).sort()).toEqual([inA.id, copyInA.id].sort())
+
+      const hidden = await call(agentB, 'get_canvas', { canvas_id: inA.id })
+      const missing = await call(agentB, 'get_canvas', { canvas_id: 'no-such-canvas' })
+      expect(hidden.isError).toBe(true)
+      expect(textOf(hidden).replace(inA.id, 'ID')).toBe(textOf(missing).replace('no-such-canvas', 'ID'))
+      expect((await call(agentB, 'update_canvas', { canvas_id: inA.id, name: 'taken' })).isError).toBe(true)
+      expect((await call(agentB, 'create_frame', { canvas_id: inA.id, name: 'x', html: '<p>x</p>' })).isError).toBe(
+        true,
+      )
+      expect((await call(agentB, 'set_frame_html', { frame_id: frameInA, html: '<p>x</p>' })).isError).toBe(true)
+      expect((await call(agentA, 'get_canvas', { canvas_id: inA.id })).isError).toBeFalsy()
+
+      const made = JSON.parse(
+        textOf(await call(agentB, 'create_canvas', { name: 'Agent canvas', workspace_id: inA.workspaceId })),
+      ) as { id: string }
+      expect((await as(local, null).get(`/api/canvases/${made.id}`)).status).toBe(200)
+      const madeCanvas = await json<Canvas>(await as(local, B).get(`/api/canvases/${made.id}`))
+      expect(madeCanvas.workspaceId).toBe(inB.workspaceId)
+    } finally {
+      await agentA.close()
+      await agentB.close()
+    }
+  })
+
+  it('leaves an unscoped request as it was', async () => {
+    const answer = await as(local, null).get('/api/canvases')
+    expect(answer.headers.get('x-zaboka-workspace-scope')).toBeNull()
+    const ids = (await json<Canvas[]>(answer)).map((c) => c.id)
+    expect(ids).toEqual(expect.arrayContaining([personal.id, inA.id, inB.id]))
+    expect((await as(local, null).get(`/api/canvases/${inA.id}`)).status).toBe(200)
+    expect(await join(local, null, inA.id)).toEqual({ kind: 'init' })
+    const agent = await mcpFor(new URL('/mcp', server.base), { Authorization: `Bearer ${agentKey}` })
+    try {
+      expect(await listed(agent)).toEqual(expect.arrayContaining([personal.id, inA.id, inB.id]))
+    } finally {
+      await agent.close()
+    }
+  })
+
+  it('refuses a malformed scope rather than ignoring it', async () => {
+    const bad = await local.req('/api/canvases', { headers: { 'x-zaboka-workspace': 'two words' } })
+    expect(bad.status).toBe(400)
+  })
+
+  it('gives another account nothing of a workspace it is not in', async () => {
+    expect((await as(stranger, A).get('/api/canvases')).status).toBe(404)
+    expect((await as(stranger, A).get(`/api/canvases/${inA.id}`)).status).toBe(404)
+    const made = await as(stranger, A).post('/api/canvases', { name: 'Intruder' })
+    expect(made.status).toBe(404)
+  })
+})
+
+describe('moving unfiled canvases into a scope', () => {
+  it('moves every canvas in no workspace once, and nothing on a second run', async () => {
+    const owner = await new Client(server).signUp('mover@zaboka.test', 'Mover')
+    const one = await json<Canvas>(await as(owner, null).post('/api/canvases', { name: 'One' }))
+    const two = await json<Canvas>(await as(owner, null).post('/api/canvases', { name: 'Two' }))
+    /* sign-up gives a new account a canvas of its own too: every unfiled canvas moves */
+    const unfiled = (await json<Canvas[]>(await as(owner, null).get('/api/canvases')))
+      .filter((c) => !c.workspaceId)
+      .map((c) => c.id)
+      .sort()
+    expect(unfiled).toEqual(expect.arrayContaining([one.id, two.id]))
+    const scoped = (body: unknown) =>
+      owner.req('/api/zaboka/assign-workspace', {
+        method: 'POST',
+        headers: scope('ws_mover', 'Personal'),
+        body: JSON.stringify(body),
+      })
+    type Moved = { workspaceId: string; workspaceName: string; dryRun: boolean; moved: { id: string }[] }
+
+    const dry = await json<Moved>(await scoped({ dryRun: true }))
+    expect(dry.dryRun).toBe(true)
+    expect(dry.moved.map((c) => c.id).sort()).toEqual(unfiled)
+    expect((await json<Canvas[]>(await as(owner, 'ws_mover').get('/api/canvases'))).length).toBe(0)
+
+    const done = await json<Moved>(await scoped({}))
+    expect(done.workspaceName).toBe('Personal')
+    expect(done.moved.map((c) => c.id).sort()).toEqual(unfiled)
+    const inScope = await json<Canvas[]>(await as(owner, 'ws_mover').get('/api/canvases'))
+    expect(inScope.map((c) => c.id).sort()).toEqual(unfiled)
+
+    expect((await json<Moved>(await scoped({}))).moved).toEqual([])
+    /* the canvases are still there for the account, unscoped */
+    expect((await as(owner, null).get(`/api/canvases/${one.id}`)).status).toBe(200)
+  })
+})
+
+describe('through the door', () => {
+  let secrets: string
+  let door: ChildProcess
+  const doorBase = () => `http://127.0.0.1:${doorPort}`
+
+  beforeAll(async () => {
+    secrets = mkdtempSync(path.join(tmpdir(), 'doop-door-'))
+    writeFileSync(
+      path.join(secrets, 'account.json'),
+      JSON.stringify({ email: 'local@zaboka.test', password: 'password12345' }),
+    )
+    writeFileSync(path.join(secrets, 'agent-key'), agentKey)
+    door = spawn(process.execPath, [path.join(ROOT, 'zaboka/door.mjs')], {
+      env: { ...process.env, DOOP_DOOR_SECRETS: secrets, DOOR_PORT: String(doorPort), DOOP_PORT: String(server.port) },
+      stdio: 'ignore',
+    })
+    const until = Date.now() + 20_000
+    for (;;) {
+      const session = await fetch(`${doorBase()}/api/auth/get-session`)
+        .then((r) => r.json() as Promise<{ session?: unknown } | null>)
+        .catch(() => null)
+      if (session?.session) break
+      if (Date.now() > until) throw new Error('the door did not open')
+      await new Promise((done) => setTimeout(done, 100))
+    }
+  }, 30_000)
+
+  afterAll(() => {
+    door?.kill()
+    if (secrets) rmSync(secrets, { recursive: true, force: true })
+  })
+
+  it('scopes MCP by its /mcp/w/<id> path, whatever header the caller adds', async () => {
+    const alpha = await json<Canvas>(
+      await fetch(`${doorBase()}/api/canvases`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...scope('door_alpha') },
+        body: JSON.stringify({ name: 'Door alpha' }),
+      }),
+    )
+    expect(alpha.workspaceId).toMatch(/^zaboka-/)
+    /* the caller claims alpha in a header; the path says bravo, and the path wins */
+    const agent = await mcpFor(new URL('/mcp/w/door_bravo', doorBase()), scope('door_alpha'))
+    try {
+      expect(await listed(agent)).not.toContain(alpha.id)
+      expect((await call(agent, 'get_canvas', { canvas_id: alpha.id })).isError).toBe(true)
+    } finally {
+      await agent.close()
+    }
+    const own = await mcpFor(new URL('/mcp/w/door_alpha', doorBase()), {})
+    try {
+      expect(await listed(own)).toEqual([alpha.id])
+    } finally {
+      await own.close()
+    }
+  })
+
+  it('turns ?zaboka-workspace= into a cookie that scopes the page and its socket', async () => {
+    const alpha = await json<Canvas>(
+      await fetch(`${doorBase()}/api/canvases`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...scope('door_page') },
+        body: JSON.stringify({ name: 'Door page' }),
+      }),
+    )
+    const handoff = await fetch(`${doorBase()}/c/${alpha.id}?zaboka-workspace=door_other&x=1`, { redirect: 'manual' })
+    expect(handoff.status).toBe(302)
+    expect(handoff.headers.get('location')).toBe(`/c/${alpha.id}?x=1`)
+    const cookie = handoff.headers
+      .getSetCookie()
+      .map((line) => line.split(';')[0])
+      .join('; ')
+    expect(cookie).toContain('zaboka-workspace=door_other')
+
+    const page = { Cookie: cookie }
+    const listing = await fetch(`${doorBase()}/api/canvases`, { headers: page })
+    expect((await json<Canvas[]>(listing)).map((c) => c.id)).not.toContain(alpha.id)
+    expect((await fetch(`${doorBase()}/api/canvases/${alpha.id}`, { headers: page })).status).toBe(404)
+    /* a header naming another workspace than the cookie is refused, not widened */
+    const clash = await fetch(`${doorBase()}/api/canvases`, { headers: { ...page, ...scope('door_page') } })
+    expect(clash.status).toBe(400)
+
+    const socket = new Client(server)
+    socket.cookies.set('zaboka-workspace', 'door_other')
+    expect(await join(socket, null, alpha.id, doorPort)).toEqual({ kind: 'closed', code: 4404 })
+    socket.cookies.set('zaboka-workspace', 'door_page')
+    expect(await join(socket, null, alpha.id, doorPort)).toEqual({ kind: 'init' })
+  })
+
+  it('moves the local account’s unfiled canvases with zaboka/assign-workspace.mjs', () => {
+    const run = (...args: string[]) => {
+      const done = spawnSync(
+        process.execPath,
+        [
+          path.join(ROOT, 'zaboka/assign-workspace.mjs'),
+          'door_home',
+          '--name',
+          'Personal',
+          '--door',
+          doorBase(),
+          ...args,
+        ],
+        { encoding: 'utf8' },
+      )
+      expect(done.status, done.stderr).toBe(0)
+      return done.stdout
+    }
+    expect(run('--dry-run')).toMatch(/^would move \d+ canvas\(es\) into "Personal"/)
+    expect(run()).toMatch(/^moved \d+ canvas\(es\) into "Personal"/)
+    expect(run()).toMatch(/^nothing to move/)
+  })
+
+  it('refuses a scoped answer from a Doop that did not hold it to the scope', async () => {
+    /* a Doop started without ZABOKA_WORKSPACES: it signs the door in and answers everything unscoped */
+    const unscoped: HttpServer = createServer((req, res) => {
+      req.resume()
+      const headers: Record<string, string | string[]> = { 'content-type': 'application/json' }
+      if (req.url?.startsWith('/api/auth/sign-in')) headers['set-cookie'] = ['better-auth.session_token=fake; Path=/']
+      res.writeHead(200, headers)
+      res.end(req.url?.startsWith('/api/auth/get-session') ? '{"session":{}}' : '[]')
+    })
+    await new Promise<void>((done) => unscoped.listen(0, '127.0.0.1', done))
+    const address = unscoped.address()
+    const upstreamPort = typeof address === 'object' && address ? address.port : 0
+    const port = await freePort()
+    const second = spawn(process.execPath, [path.join(ROOT, 'zaboka/door.mjs')], {
+      env: { ...process.env, DOOP_DOOR_SECRETS: secrets, DOOR_PORT: String(port), DOOP_PORT: String(upstreamPort) },
+      stdio: 'ignore',
+    })
+    try {
+      const until = Date.now() + 10_000
+      let plain: Response | undefined
+      while (!plain && Date.now() < until) {
+        plain = await fetch(`http://127.0.0.1:${port}/api/canvases`).catch(() => undefined)
+        if (!plain) await new Promise((done) => setTimeout(done, 100))
+      }
+      expect(plain?.status).toBe(200)
+      const held = await fetch(`http://127.0.0.1:${port}/api/canvases`, { headers: scope('door_page') })
+      expect(held.status).toBe(502)
+      expect(await held.text()).toContain('ZABOKA_WORKSPACES=true')
+      const agent = await fetch(`http://127.0.0.1:${port}/mcp/w/door_page`, { method: 'POST', body: '{}' })
+      expect(agent.status).toBe(502)
+    } finally {
+      second.kill()
+      unscoped.close()
+    }
+  })
+})
+
+describe('without ZABOKA_WORKSPACES', () => {
+  it('ignores the header, as upstream Doop does', async () => {
+    const plain = await startServer()
+    try {
+      const someone = await new Client(plain).signUp('plain@zaboka.test', 'Plain')
+      const made = await json<Canvas>(await as(someone, A).post('/api/canvases', { name: 'Plain' }))
+      expect(made.workspaceId ?? null).toBeNull()
+      const listing = await as(someone, B).get('/api/canvases')
+      expect(listing.headers.get('x-zaboka-workspace-scope')).toBeNull()
+      expect((await json<Canvas[]>(listing)).map((c) => c.id)).toContain(made.id)
+      expect((await as(someone, B).get(`/api/canvases/${made.id}`)).status).toBe(200)
+    } finally {
+      plain.stop()
+    }
+  }, 60_000)
+})
