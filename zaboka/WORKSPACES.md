@@ -60,6 +60,13 @@ Creating it skips the billing check: locally, billing is off.
   `400` from the door.
 - An account that is not a member of the workspace gets `404` for everything, and `create_canvas`
   refuses. Sending the header never adds anyone to a workspace.
+- Ids in a body or query answer as the path's canvas does: a frame, component, comment or canvas
+  id from another workspace gets byte for byte the answer a missing id gets. That covers references,
+  the flow start, stacking, components from a frame or another canvas, comment anchors, PDF export's
+  `frames` and live activities. Some of those answers are `403` for a missing id too (the import
+  route, live activities); hidden ones match them.
+- The desktop runner's `/api/local-agent/poll`, `/finish` and `/stop` are `404`: its runs carry
+  their canvas inside the run, for the whole account, so a scope cannot narrow them.
 
 Every answer to a scoped request carries `X-Zaboka-Workspace-Scope: <Doop workspace id>`, and so
 does the WebSocket handshake. If a scoped answer lacks it, the door refuses it with `502`
@@ -71,8 +78,81 @@ own scope. Otherwise the header wins, and a cookie that disagrees with it is ref
 injected agent key adds no rights: an MCP call that uses it is held to the scope like any other.
 
 **Unscoped requests.** Requests that name no workspace work exactly as before and see every canvas
-the account can reach. Until Zaboka always sends a scope, this is the gap: a plain `/mcp` agent, or a
-Design window opened without `?zaboka-workspace=`, sees everything.
+the account can reach, except an archived workspace's (below). Until Zaboka always sends a scope,
+this is the gap: a plain `/mcp` agent, or a Design window opened without `?zaboka-workspace=`, sees
+everything. The door's switch below closes it once Zaboka sends one everywhere.
+
+## Requiring a workspace
+
+With `ZABOKA_REQUIRE_WORKSPACE=true` on the door, every request must name a Zaboka workspace. One
+that names none gets `403` `{ "error": "zaboka_workspace_required", "message": ... }` from the
+door, before Doop sees it, and so does a WebSocket upgrade. What names no canvas stays open:
+`/healthz`, `/.well-known/` (OAuth metadata), the built app's files (`/assets/`, top-level files
+such as `/favicon.ico`) and the public `/i/`, `/a/`, `/bg/`, `/icons/`, `/photos/` routes.
+
+The switch is off by default, and `deploy.mjs` keeps it off (`REQUIRE_WORKSPACE`). Zaboka's Design
+window and its `/mcp` registration name no workspace yet, so turning it on now would lock Zaboka
+out. Turn it on once Zaboka sends its workspace on every request (see "Framing" below); the deploy
+health check then names a throwaway workspace, which none of its checks creates. Off, the door
+behaves exactly as before.
+
+## Archiving a workspace
+
+    node zaboka/archive-workspace.mjs <zabokaWorkspaceId> [--unarchive] [--dry-run] [--door http://127.0.0.1:4410]
+
+When a Zaboka workspace is deleted, its designs should go out of sight without being deleted.
+Archiving does that:
+
+- The Doop workspace and every canvas in it are hidden from every request, scoped or not, with the
+  same answer a missing one gets: REST `404`, room `4404`, MCP's "no canvas", and left out of
+  `GET /api/workspaces` and every list. Open rooms on its canvases close with `4403`.
+- A request scoped to the archived workspace gets `410`
+  `{ "error": "zaboka_workspace_archived", "message": ... }`, MCP included, instead of creating
+  the workspace again. Only archive and unarchive answer.
+- Nothing is deleted. Unarchiving shows the workspace and its canvases exactly as they were.
+
+The script calls the two endpoints through the door, as Zaboka would:
+
+    POST /api/zaboka/archive-workspace     X-Zaboka-Workspace: <id>   { "dryRun": false }
+    POST /api/zaboka/unarchive-workspace   X-Zaboka-Workspace: <id>   { "dryRun": false }
+
+Both answer `{ workspaceId, workspaceName, dryRun, archived, changed, canvases: [{ id, name }] }`.
+`dryRun: true` reports what would change and changes nothing. Running either twice is harmless:
+the second answers `changed: false`. Only the workspace's owner or an admin may call them; anyone
+else, and a workspace Doop never saw, gets `404` `workspace not found`. Neither creates a workspace.
+
+The flag lives in a table of its own, `zaboka_archived_workspaces (workspace_id, archived_at)`,
+which Doop creates at boot if it is missing (not an upstream migration), and is read into memory
+then. Wiring Zaboka to call archive when a workspace is deleted is Zaboka's side and not done yet.
+
+## Framing
+
+The page handoff relies on the `SameSite=Lax` cookie, so a real Chrome checks it
+(`tests/zabokaFramedBrowser.test.ts`). A parent page iframes the door with
+`?zaboka-workspace=<id>`, and the door requires a workspace:
+
+- **Same-site parent** (`http://127.0.0.1:<another port>`, the door's own site): it works. The
+  cookie is set and every request the app makes afterwards carries it. Every API call comes back
+  with `X-Zaboka-Workspace-Scope`. The app's WebSocket is let through with the scope confirmed in
+  its handshake, and joins the canvas. A canvas from another workspace is `404` over REST and
+  `4404` in the room.
+- **Cross-site parent** (`http://localhost:<port>` framing `127.0.0.1`): it fails, as expected.
+  Chrome does not keep a Lax cookie set inside a cross-site frame. Every request after the handoff
+  names no workspace, and the door refuses it with `zaboka_workspace_required`. Without the switch
+  it would silently answer unscoped.
+
+`SameSite=None; Secure` would fix the cross-site case only over HTTPS, and the door is plain HTTP on
+loopback, so the cookie stays `Lax`.
+
+Zaboka does not frame Doop today. Its Design window is an Electron view whose requests go through
+Zaboka's own forwarder, which drops `Set-Cookie` and sends no workspace. So neither the cookie nor
+anything else carries a scope there yet. What Zaboka needs, before the switch can go on:
+
+1. The forwarder adds `X-Zaboka-Workspace: <id>` (and optionally `X-Zaboka-Workspace-Name`) to
+   every request it forwards, WebSocket upgrades included. A header needs no cookie and no
+   SameSite rule, and it wins over any cookie.
+2. Zaboka registers MCP as `http://127.0.0.1:4410/mcp/w/<id>` instead of plain `/mcp`.
+3. Zaboka calls `POST /api/zaboka/archive-workspace` when a workspace is deleted.
 
 ## Moving existing canvases into a scope
 
@@ -92,41 +172,41 @@ scope rides an `AsyncLocalStorage`.
 - `zaboka/workspaceScope.ts` handles the header, the mapping and the scope itself. It is pure, so
   `access.ts` and `workspaces.ts` can import it.
 - `zaboka/workspaceScopeRoutes.ts` holds the request middleware, the `/api` gate, creating the
-  workspace on first sight, and the move endpoint.
-- `zaboka/door.mjs` handles the path rewrite, the cookie handoff, header precedence and refusing
-  unconfirmed answers.
+  workspace on first sight, the move endpoint, and archiving.
+- `zaboka/door.mjs` handles the path rewrite, the cookie handoff, header precedence, refusing
+  unconfirmed answers, and requiring a workspace when switched on.
 
 The seams in upstream files are each marked `Zaboka seam`:
 
-| File                   | Seam                                                                                                                                                                                                                                                                                                            |
-| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `server/access.ts`     | `canvasRole`, `guestCanvasRole`, `hasDurableCanvasAccess` and `canManageCanvas` give nothing for a canvas outside the scope                                                                                                                                                                                     |
-| `server/workspaces.ts` | `canvasesFor` drops canvases outside the scope. `createWorkspace` takes an optional id                                                                                                                                                                                                                          |
-| `server/index.ts`      | mounts the middleware after the work budget and again after `express.json`, and the `/api` gate after the session gate. `requireCanvas` and the room's join treat a hidden canvas as missing. Create and duplicate use the scope. The WebSocket handshake confirms the scope, and each socket message enters it |
-| `server/mcp.ts`        | `create_canvas` creates in the scope                                                                                                                                                                                                                                                                            |
-| `server/env.ts`        | `ZABOKA_WORKSPACES` (default off), also listed in `.env.example`                                                                                                                                                                                                                                                |
+| File                   | Seam                                                                                                                                                                                                                                                                                                                                                                                  |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `server/access.ts`     | `canvasRole`, `guestCanvasRole`, `hasDurableCanvasAccess` and `canManageCanvas` give nothing for a canvas outside the scope or in an archived workspace                                                                                                                                                                                                                               |
+| `server/workspaces.ts` | `canvasesFor` drops canvases outside the scope. `listFor` and `requireWorkspace` leave out an archived workspace. `createWorkspace` takes an optional id                                                                                                                                                                                                                              |
+| `server/index.ts`      | mounts the middleware after the work budget and again after `express.json`, and the `/api` gate after the session gate. `requireCanvas` and the room's join treat a hidden canvas as missing. Create and duplicate use the scope. The WebSocket handshake confirms the scope, and each socket message enters it. Boot reads the archived workspaces, and archiving closes their rooms |
+| `server/mcp.ts`        | `create_canvas` creates in the scope                                                                                                                                                                                                                                                                                                                                                  |
+| `server/env.ts`        | `ZABOKA_WORKSPACES` (default off), also listed in `.env.example`                                                                                                                                                                                                                                                                                                                      |
 
 A scope stays open only while its request or socket is open. A timer or job started inside a
 request inherits the context but is not scoped once the answer has gone, so background work runs
 as it always has.
 
 Tests: `tests/zabokaWorkspacesHttp.test.ts` runs a real server and the real door. It covers two
-scopes over REST, the room and MCP, the door's path, cookie and fail-closed handling, the move
-script, unscoped requests, and a server without the flag.
+scopes over REST, the room and MCP, ids from another workspace in a body or query, the door's path,
+cookie and fail-closed handling, the require switch, archiving and unarchiving, the move and archive
+scripts, unscoped requests, and a server without the flag. `tests/zabokaFramedBrowser.test.ts`
+frames the door in Chrome (see "Framing"). `tests/zabokaDoor.ts` starts the door for both.
 
 ## Limits
 
 - **One cookie per browser.** Two Design windows in one browser session with different scopes
   share a single `zaboka-workspace` cookie, so the last one opened wins for both. Zaboka's Design
   window should open one workspace at a time, or use separate browser sessions.
-- **SameSite.** The cookie is `SameSite=Lax`. If Zaboka frames the door from another site (not
-  `127.0.0.1` or the same tailnet host), the browser may not send it. The page then falls back to
-  unscoped, or is refused if Zaboka also sends a header.
 - **Public by id.** `/i/<frameId>` images and `/a/` assets are public by id, as upstream. Knowing
   an id from another workspace still shows its picture. Nothing lists those ids across scopes.
-- **Some 403s.** Routes that take a canvas id in the body rather than the path still refuse
-  out-of-scope canvases, through `canvasRole`, but may answer `403` instead of `404`.
 - **The resident agent** (Doop's own agent) runs in the background, unscoped. In Zaboka the Design
   agent comes from Zaboka, so this matters only if Doop's agent connections are switched back on.
-- **No retraction.** A Zaboka workspace that is deleted leaves its Doop workspace and canvases in
-  place. Nothing is deleted automatically.
+- **Cross-site framing.** A page from another site that frames the door loses the workspace (see
+  "Framing"). The header from Zaboka's forwarder does not depend on cookies.
+- **Archived, but public by id.** An archived canvas's `/i/` images and `/a/` assets still load
+  for anyone who has the id, like any other canvas's. Background work already running on its canvases
+  (a resident run, a queued render) finishes unscoped.
