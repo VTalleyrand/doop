@@ -177,18 +177,9 @@ async function removeRow(id: string): Promise<void> {
   rows.delete(id)
 }
 
-/** The workspace whose library holds the font file `assetId`: undefined for
- *  a personal font, a font no longer in any library, or (never expected) one
- *  file in two workspaces' libraries, so a caller never has to guess. */
-export function fontWorkspaceIdForAsset(assetId: string): string | undefined {
-  const workspaces = new Set<string | null>()
-  for (const row of rows.values()) if (row.assetId === assetId) workspaces.add(row.workspaceId)
-  const [only] = workspaces
-  return workspaces.size === 1 && only ? only : undefined
-}
-
 /** Remove a font from a library. Frames that already load it keep the face
- *  (the asset is immutable); the font just stops being offered. */
+ *  (the asset is immutable, and keeps the workspace it was uploaded to); the
+ *  font just stops being offered. */
 export async function deleteFont(id: string, userId: string): Promise<boolean> {
   const row = rows.get(id)
   if (!row) return false

@@ -86,9 +86,32 @@ it("names the workspace whose library holds a font, for that workspace's members
     expect(await answer.json()).toEqual({ workspaceId: workspaceA })
   }
   await expectMissing(stranger, assetId)
-  /* removed from the library, the file belongs to no workspace any more */
+})
+
+it("keeps naming a removed font's workspace, so frames there still load it", async () => {
+  const font: CustomFont = await (await uploadFont(owner, 'Gone Sans', workspaceA)).json()
+  const assetId = idOf(font.url)
+  const file = new URL(font.url).pathname
+  const canvas: Canvas = await (await owner.post('/api/canvases', { name: 'Uses it', workspaceId: workspaceA })).json()
+  const html = `<html><head><style>@font-face{font-family:'Gone Sans';src:url('${font.url}')}</style></head><body style="font-family:'Gone Sans'">Hi</body></html>`
+  expect((await owner.post(`/api/canvases/${canvas.id}/frames`, { name: 'Hero', html })).status).toBe(200)
+
   expect((await owner.delete(`/api/fonts/${font.id}`)).status).toBe(200)
-  await expectMissing(owner, assetId)
+  const library: CustomFont[] = await (await owner.get(`/api/fonts?workspace=${workspaceA}`)).json()
+  expect(library.some((f) => f.id === font.id)).toBe(false)
+
+  for (const member of [owner, mate]) {
+    const answer = await ownerOf(member, assetId)
+    expect(answer.status).toBe(200)
+    expect(await answer.json()).toEqual({ workspaceId: workspaceA })
+    expect((await member.req(file)).status).toBe(200)
+  }
+  /* a caller from another workspace, or a request scoped to another Zaboka
+     workspace, is refused as before */
+  const workspaceB = (await (await stranger.post('/api/workspaces', { name: 'Bravo B' })).json()).id
+  expect(workspaceB).not.toBe(workspaceA)
+  await expectMissing(stranger, assetId)
+  await expectMissing(mate, assetId, { 'x-zaboka-workspace': 'zw-elsewhere' })
 })
 
 it('answers a personal font, which no workspace holds, with 404', async () => {
