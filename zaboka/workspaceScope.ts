@@ -50,6 +50,14 @@ export function doopWorkspaceIdFor(zabokaId: string): string {
   return `zaboka-${createHash('sha256').update(zabokaId).digest('base64url').slice(0, 16)}`
 }
 
+const DERIVED_ID = /^zaboka-[A-Za-z0-9_-]{16}$/
+
+/** Is this Doop workspace id one `doopWorkspaceIdFor` made: some Zaboka workspace's scope? The hash
+ *  cannot be undone, so this says only that it is a scope, not whose. */
+export function isScopeWorkspaceId(workspaceId: string): boolean {
+  return DERIVED_ID.test(workspaceId)
+}
+
 export function isZabokaWorkspaceId(value: string): boolean {
   return ZABOKA_ID.test(value)
 }
