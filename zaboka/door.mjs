@@ -159,9 +159,11 @@ const UNSCOPED_DOOP =
 /* ZABOKA_REQUIRE_WORKSPACE=true: every request must name a Zaboka workspace (zaboka/WORKSPACES.md).
    Off by default, so Zaboka can keep calling plain /mcp and opening Design unscoped until it always
    sends its workspace. What stays open names no canvas a scope could hide: health checks, OAuth
-   metadata, the built app's files and the public /i/ and /a/ routes, as they are public anyway. */
+   metadata, the built app's files and the public /i/ and /a/ routes, as they are public anyway,
+   and /u/<token>: an agent curls its upload there with no header, and the single-use ticket, minted
+   by a call already held to its workspace, carries its canvas. */
 const REQUIRE_SCOPE = process.env.ZABOKA_REQUIRE_WORKSPACE === 'true'
-const NEEDS_NO_SCOPE = /^\/(?:healthz(?:\/|$)|\.well-known\/|assets\/|i\/|a\/|bg\/|icons\/|photos\/)/
+const NEEDS_NO_SCOPE = /^\/(?:healthz(?:\/|$)|\.well-known\/|assets\/|i\/|a\/|u\/|bg\/|icons\/|photos\/)/
 const SCOPE_REQUIRED =
   'Name a Zaboka workspace: X-Zaboka-Workspace: <id>, /mcp/w/<id> for agents, or ?zaboka-workspace=<id> on the page address.'
 /** Does this unscoped address get refused? A top-level file of the built app (favicon.ico) passes. */
