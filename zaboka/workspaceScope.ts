@@ -99,9 +99,25 @@ export function activeScope(): ZabokaScope | undefined {
   return storage.getStore()
 }
 
-/** Is this canvas hidden from the current request? Only while a scope is open; a personal canvas
- *  (no workspace) is outside every scope. */
+/** Doop workspaces whose Zaboka workspace was archived (zaboka/workspaceScopeRoutes.ts keeps
+ *  this in step with its table). Their canvases are hidden from everyone, scoped or not, until
+ *  unarchived; nothing of theirs is deleted. */
+const archived = new Set<string>()
+
+export function isArchivedZabokaWorkspace(workspaceId: string): boolean {
+  return archived.has(workspaceId)
+}
+
+export function setZabokaWorkspaceArchived(workspaceId: string, isArchived: boolean): void {
+  if (isArchived) archived.add(workspaceId)
+  else archived.delete(workspaceId)
+}
+
+/** Is this canvas hidden from the current request? While a scope is open, every canvas outside
+ *  it (a personal canvas, with no workspace, is outside every scope); always, a canvas of an
+ *  archived Zaboka workspace. */
 export function outsideZabokaScope(canvas: { workspaceId?: string | null }): boolean {
+  if (canvas.workspaceId && archived.has(canvas.workspaceId)) return true
   const scope = storage.getStore()
   return !!scope?.open && canvas.workspaceId !== scope.workspaceId
 }
