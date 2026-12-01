@@ -94,7 +94,11 @@ const listed = async (client: McpClient) =>
 
 beforeAll(async () => {
   doorPort = await freePort()
-  server = await startServer({ ZABOKA_WORKSPACES: 'true', TRUSTED_ORIGINS: `http://127.0.0.1:${doorPort}` })
+  server = await startServer({
+    ZABOKA_WORKSPACES: 'true',
+    RESIDENT_TASK_LIMIT: '10',
+    TRUSTED_ORIGINS: `http://127.0.0.1:${doorPort}`,
+  })
   local = await new Client(server).signUp('local@zaboka.test', 'Local')
   stranger = await new Client(server).signUp('stranger@zaboka.test', 'Stranger')
   agentKey = (await json<{ secret: string }>(await local.post('/api/agent-keys', { name: 'door' }))).secret
@@ -150,6 +154,26 @@ describe('a scoped request sees one workspace', () => {
     const ids = (c: Canvas[]) => c.map((one) => one.id).sort()
     expect(ids(await json<Canvas[]>(await as(local, A).get('/api/canvases')))).toEqual(ids([inA, copyInA]))
     expect(ids(await json<Canvas[]>(await as(local, B).get('/api/canvases')))).toEqual([inB.id])
+  })
+
+  it('resolves a task or feedback id only inside its workspace', async () => {
+    const a = as(local, A)
+    const b = as(local, B)
+    const task = await json<{ id: string }>(await a.post(`/api/canvases/${inA.id}/cards`, { title: 'alpha hero' }))
+    const fb = await json<{ id: string }>(await a.post(`/api/tasks/${task.id}/feedback`, { text: 'bolder' }))
+
+    expect(await json(await a.get(`/api/tasks/${task.id}`))).toEqual({ id: task.id, canvasId: inA.id })
+    expect(await json(await a.get(`/api/feedback/${fb.id}`))).toEqual({ id: fb.id, taskId: task.id, canvasId: inA.id })
+
+    for (const [hiddenPath, missingPath] of [
+      [`/api/tasks/${task.id}`, '/api/tasks/no-such-task'],
+      [`/api/feedback/${fb.id}`, '/api/feedback/no-such-feedback'],
+    ] as const) {
+      const hidden = await b.get(hiddenPath)
+      const missing = await b.get(missingPath)
+      expect(hidden.status).toBe(404)
+      expect(await hidden.json()).toEqual(await missing.json())
+    }
   })
 
   it('answers another workspace’s canvas exactly as a missing one', async () => {
