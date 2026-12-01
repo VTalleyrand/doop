@@ -15,11 +15,11 @@ live service. An upstream deployment never sees any of this.
 from `A-Z a-z 0-9 . _ ~ : @ -`, so the same id works in a header, a path and a cookie. A request
 names it in one of three ways:
 
-| Who                        | How                                                                                          |
-| -------------------------- | -------------------------------------------------------------------------------------------- |
-| HTTP, REST, WebSocket      | header `X-Zaboka-Workspace: <id>`                                                            |
-| The Design window (iframe) | `?zaboka-workspace=<id>` on the first URL. The door stores it in a cookie and redirects      |
-| MCP agents                 | `http://127.0.0.1:4410/mcp/w/<id>`. The door rewrites it to `/mcp`. Plain `/mcp` still works |
+| Who                        | How                                                                                                                     |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| HTTP, REST, WebSocket      | header `X-Zaboka-Workspace: <id>`                                                                                       |
+| The Design window (iframe) | `?zaboka-workspace=<id>` on the first URL. The door stores it in a cookie and redirects                                 |
+| MCP agents                 | `http://127.0.0.1:4410/mcp/w/<id>`. The door rewrites it to `/mcp`. Plain `/mcp` works only with the require switch off |
 
 An optional display name rides along as `X-Zaboka-Workspace-Name`, or as `?zaboka-workspace-name=`
 next to the id. Percent-encode it when it is not ASCII. Doop decodes it, drops control characters
@@ -77,10 +77,9 @@ started without the flag therefore fails closed for scoped callers instead of an
 own scope. Otherwise the header wins, and a cookie that disagrees with it is refused. The door's
 injected agent key adds no rights: an MCP call that uses it is held to the scope like any other.
 
-**Unscoped requests.** Requests that name no workspace work exactly as before and see every canvas
-the account can reach, except an archived workspace's (below). Until Zaboka always sends a scope,
-this is the gap: a plain `/mcp` agent, or a Design window opened without `?zaboka-workspace=`, sees
-everything. The door's switch below closes it once Zaboka sends one everywhere.
+**Unscoped requests.** Doop itself answers a request that names no workspace exactly as before:
+it sees every canvas the account can reach, except an archived workspace's (below). On the live
+door they never get that far, since the door requires a workspace (next section).
 
 ## Requiring a workspace
 
@@ -88,13 +87,18 @@ With `ZABOKA_REQUIRE_WORKSPACE=true` on the door, every request must name a Zabo
 that names none gets `403` `{ "error": "zaboka_workspace_required", "message": ... }` from the
 door, before Doop sees it, and so does a WebSocket upgrade. What names no canvas stays open:
 `/healthz`, `/.well-known/` (OAuth metadata), the built app's files (`/assets/`, top-level files
-such as `/favicon.ico`) and the public `/i/`, `/a/`, `/bg/`, `/icons/`, `/photos/` routes.
+such as `/favicon.ico`), the public `/i/`, `/a/`, `/bg/`, `/icons/`, `/photos/` routes, and
+`/u/<token>`, where an agent curls the file an `upload_asset` or `upload_font` ticket is for (the
+single-use ticket was minted by a call already held to its workspace and carries its canvas).
 
-The switch is off by default, and `deploy.mjs` keeps it off (`REQUIRE_WORKSPACE`). Zaboka's Design
-window and its `/mcp` registration name no workspace yet, so turning it on now would lock Zaboka
-out. Turn it on once Zaboka sends its workspace on every request (see "Framing" below); the deploy
-health check then names a throwaway workspace, which none of its checks creates. Off, the door
-behaves exactly as before.
+The door's switch is off by default. `deploy.mjs` turns it on for the live door
+(`REQUIRE_WORKSPACE = 'true'`), since Zaboka now names its workspace on every request (see
+"Framing" below). Its health check names a throwaway workspace, `doop-deploy-health`, in the
+header; none of its checks creates it. To let unscoped callers in again, set `REQUIRE_WORKSPACE`
+to `'false'` and deploy: off, the door behaves exactly as before.
+
+A browser opening the door directly (Tailscale Serve, a bookmark) must carry
+`?zaboka-workspace=<id>` on its first URL, or it is refused.
 
 ## Archiving a workspace
 
@@ -123,7 +127,8 @@ else, and a workspace Doop never saw, gets `404` `workspace not found`. Neither 
 
 The flag lives in a table of its own, `zaboka_archived_workspaces (workspace_id, archived_at)`,
 which Doop creates at boot if it is missing (not an upstream migration), and is read into memory
-then. Wiring Zaboka to call archive when a workspace is deleted is Zaboka's side and not done yet.
+then. Zaboka calls archive after it deletes a workspace, retrying while Doop is down, and treats
+`404` (a workspace Doop never saw) as done.
 
 ## Framing
 
@@ -144,15 +149,21 @@ The page handoff relies on the `SameSite=Lax` cookie, so a real Chrome checks it
 `SameSite=None; Secure` would fix the cross-site case only over HTTPS, and the door is plain HTTP on
 loopback, so the cookie stays `Lax`.
 
-Zaboka does not frame Doop today. Its Design window is an Electron view whose requests go through
-Zaboka's own forwarder, which drops `Set-Cookie` and sends no workspace. So neither the cookie nor
-anything else carries a scope there yet. What Zaboka needs, before the switch can go on:
+Zaboka does not frame Doop. Its Design window is an Electron view whose requests go through
+Zaboka's own forwarder (Zaboka's `packages/zaboka-design`), which drops `Set-Cookie`, so the cookie
+plays no part there. Instead Zaboka names the workspace itself:
 
-1. The forwarder adds `X-Zaboka-Workspace: <id>` (and optionally `X-Zaboka-Workspace-Name`) to
-   every request it forwards, WebSocket upgrades included. A header needs no cookie and no
-   SameSite rule, and it wins over any cookie.
-2. Zaboka registers MCP as `http://127.0.0.1:4410/mcp/w/<id>` instead of plain `/mcp`.
-3. Zaboka calls `POST /api/zaboka/archive-workspace` when a workspace is deleted.
+1. The forwarder adds `X-Zaboka-Workspace: <id>` and `X-Zaboka-Workspace-Name` (percent-encoded)
+   to every request it forwards, WebSocket upgrades included, and never passes on a copy the page
+   sent. A header needs no cookie and no SameSite rule, and it wins over any cookie. The window's
+   first URL also carries `?zaboka-workspace=<id>` beside `?zaboka-theme=`.
+2. Its saved MCP registration still reads `http://127.0.0.1:4410/mcp`; Zaboka rewrites it to
+   `/mcp/w/<id>` when it hands it to an agent, so every agent call names its workspace.
+3. Design opens the Doop workspace Doop derives (`GET /api/workspaces/<derived id>`, which makes it).
+4. Zaboka calls `POST /api/zaboka/archive-workspace` after a workspace is deleted (above).
+
+`tests/zabokaWorkspacesHttp.test.ts` sends these exact shapes through a door that requires a
+workspace.
 
 ## Moving existing canvases into a scope
 
@@ -192,8 +203,9 @@ as it always has.
 
 Tests: `tests/zabokaWorkspacesHttp.test.ts` runs a real server and the real door. It covers two
 scopes over REST, the room and MCP, ids from another workspace in a body or query, the door's path,
-cookie and fail-closed handling, the require switch, archiving and unarchiving, the move and archive
-scripts, unscoped requests, and a server without the flag. `tests/zabokaFramedBrowser.test.ts`
+cookie and fail-closed handling, the require switch (with the request shapes Zaboka sends and the
+deploy health check), archiving and unarchiving, the move and archive scripts, unscoped requests,
+and a server without the flag. `tests/zabokaFramedBrowser.test.ts`
 frames the door in Chrome (see "Framing"). `tests/zabokaDoor.ts` starts the door for both.
 
 ## Limits

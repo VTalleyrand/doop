@@ -13,8 +13,10 @@ change is worth having, but prefer this folder for anything only Zaboka needs.
   the one local account, so there is no login. Calls to `/mcp` with no credentials get that account's
   agent key, so Zaboka's agents reach Doop's design tools without one.
 - **Zaboka** shows Doop in its Design window (the `zaboka-design` package) and registers
-  `http://127.0.0.1:4410/mcp` as an MCP server for its agents. Tailscale Serve may also put the door on
-  the tailnet over HTTPS for a browser.
+  `http://127.0.0.1:4410/mcp` as an MCP server for its agents, handed to each agent as
+  `/mcp/w/<workspace id>`. Tailscale Serve may also put the door on the tailnet over HTTPS for a
+  browser, which must open it with `?zaboka-workspace=<id>`: the door refuses requests that name no
+  workspace.
 
 Zaboka Design opens a canvas with `?zaboka-theme=light|dark`. `zaboka/door.mjs` saves that
 choice as Doop's theme in localStorage (`doop-theme`), then opens the same URL without the parameter.
